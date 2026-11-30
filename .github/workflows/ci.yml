@@ -1,0 +1,29 @@
+name: EcomSphere CI
+
+# Start only when this lab's bootstrap branch receives a push.
+on:
+  push:
+    branches: [session19-ci-bootstrap]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: EcomSphere checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Download the commit being checked into the runner's working directory.
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Prove that the runner can read the actual application files.
+      - name: Inspect application
+        run: |
+          git log -1 --oneline
+          test -f databricks.yml
+          test -f tests/test_fixtures.py
+          echo "EcomSphere files are available"
