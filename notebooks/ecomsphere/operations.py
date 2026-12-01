@@ -22,6 +22,7 @@ def metrics(c):
     if current_duplicates or c.scalar(f"SELECT count(*) FROM {fact} WHERE customer_key='-1'"):
         raise RuntimeError('Customer dimension resolution failed')
     actual = (f[0],f[2],rejects,events,versions)
+    # Agreement across serving tables does not prove completeness.
     if actual != EXPECTED[c.batch]:
         raise RuntimeError(f'Fixture check failed: expected {EXPECTED[c.batch]}, observed {actual}')
     return f[0],Decimal(f[2]),rejects
