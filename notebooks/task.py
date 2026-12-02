@@ -1,7 +1,7 @@
 # Databricks notebook source
 # Read parameters injected by Lakeflow Jobs. The bundle supplies the deployed module directory.
 import sys
-for name, default in [('stage',''),('catalog',''),('prefix',''),('batch','1'),('run_id',''),('module_path',''),('confirmation','')]:
+for name, default in [('stage',''),('catalog',''),('prefix',''),('batch','1'),('run_id',''),('module_path',''),('confirmation',''),('demo_fail','NO')]:
     dbutils.widgets.text(name,default)
 module_path = dbutils.widgets.get('module_path')
 # Use an absolute workspace path; do not rely on the notebook's serverless working directory.
@@ -22,7 +22,20 @@ from ecomsphere.operations import reconcile, finalize, record_failure, reset
 c = Context(spark,dbutils,dbutils.widgets.get('catalog'),dbutils.widgets.get('prefix'),dbutils.widgets.get('run_id'),int(dbutils.widgets.get('batch')))
 stage = dbutils.widgets.get('stage')
 # Dispatch the requested stage; let exceptions propagate so Jobs can mark failed tasks correctly.
-actions = {'setup':setup,'simulate':generate_sources,'ingest':ingest,'silver':process_silver,'gold':model_gold,'reconcile':reconcile,'finalize':finalize,'failure':record_failure}
+actions = {
+    'setup': setup,
+    'simulate': generate_sources,
+    'ingest': ingest,
+    # Route the two branches to disjoint ingestion adapters.
+    'ingest_relational': lambda c: ingest(c, 'DELTA'),
+    'ingest_files': lambda c: ingest(c, 'JSON'),
+    'silver': process_silver,
+    'gold': model_gold,
+    # The optional failure switch affects reconciliation only.
+    'reconcile': lambda c: reconcile(c, dbutils.widgets.get('demo_fail')),
+    'finalize': finalize,
+    'failure': record_failure,
+}
 if stage == 'reset':
     reset(c,dbutils.widgets.get('confirmation'))
 elif stage in actions:

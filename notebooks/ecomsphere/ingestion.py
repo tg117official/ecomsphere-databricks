@@ -54,11 +54,14 @@ def ingest_events(c):
     query.awaitTermination()
 
 
-def ingest(c):
+def ingest(c, source_type=None):
     # The control table selects datasets and dispatches them to the appropriate adapter.
     p = c.table('meta','pipeline_config')
     rows = c.sql(f'SELECT * FROM {p} WHERE is_active ORDER BY source_object').collect()
     for row in rows:
+        # Each parallel task owns one source type; the original unfiltered entry remains valid.
+        if source_type is not None and row.source_type != source_type:
+            continue
         if row.source_type=='DELTA':
             ingest_relational(c,row)
         elif row.source_type=='JSON' and row.source_object=='order_event_log':

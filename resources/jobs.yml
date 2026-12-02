@@ -1,4 +1,4 @@
-# A single master job with sequential serverless notebook tasks.
+# A master job with parallel ingestion and a downstream success gate.
 # No classic cluster configuration is required for serverless notebook tasks.
 resources:
   jobs:
@@ -10,6 +10,9 @@ resources:
       parameters:
         - name: batch
           default: "1"
+        # Default is safe: only an explicit YES triggers the teaching failure.
+        - name: demo_fail
+          default: "NO"
       tasks:
         - task_key: setup
           max_retries: 0
@@ -33,21 +36,36 @@ resources:
               prefix: ${var.prefix}
               run_id: "{{job.run_id}}"
               module_path: ${workspace.file_path}/notebooks
-        - task_key: bronze_ingestion
+        # Both tasks depend on the same completed source generation.
+        - task_key: ingest_relational
           depends_on:
             - task_key: generate_sources
           max_retries: 0
           notebook_task:
             notebook_path: ../notebooks/task.py
             base_parameters:
-              stage: ingest
+              stage: ingest_relational
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: ingest_files
+          depends_on:
+            - task_key: generate_sources
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: ingest_files
               catalog: ${var.catalog}
               prefix: ${var.prefix}
               run_id: "{{job.run_id}}"
               module_path: ${workspace.file_path}/notebooks
         - task_key: quality_and_silver
           depends_on:
-            - task_key: bronze_ingestion
+            - task_key: ingest_relational
+            - task_key: ingest_files
+          run_if: ALL_SUCCESS
           max_retries: 0
           notebook_task:
             notebook_path: ../notebooks/task.py
@@ -72,7 +90,10 @@ resources:
         - task_key: reconciliation
           depends_on:
             - task_key: gold_modeling
-          max_retries: 0
+          # One configured retry; disable extra serverless optimization retries.
+          max_retries: 1
+          min_retry_interval_millis: 0
+          disable_auto_optimization: true
           notebook_task:
             notebook_path: ../notebooks/task.py
             base_parameters:
@@ -84,6 +105,7 @@ resources:
         - task_key: finalize
           depends_on:
             - task_key: reconciliation
+          run_if: ALL_SUCCESS
           max_retries: 0
           notebook_task:
             notebook_path: ../notebooks/task.py
@@ -97,7 +119,8 @@ resources:
           depends_on:
             - task_key: setup
             - task_key: generate_sources
-            - task_key: bronze_ingestion
+            - task_key: ingest_relational
+            - task_key: ingest_files
             - task_key: quality_and_silver
             - task_key: gold_modeling
             - task_key: reconciliation
