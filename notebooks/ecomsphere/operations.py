@@ -28,7 +28,12 @@ def metrics(c):
     return f[0],Decimal(f[2]),rejects
 
 
-def reconcile(c):
+def reconcile(c, demo_fail='NO'):
+    # An opt-in teaching failure stops this read-only task before any commit.
+    if demo_fail not in ('YES', 'NO'):
+        raise ValueError('demo_fail must be YES or NO')
+    if demo_fail == 'YES':
+        raise RuntimeError('SESSION20_DEMO_FAILURE: repair with demo_fail=NO')
     # Quarantined business rows are expected in batch 2; structural or reconciliation failures stop the job.
     n,revenue,rejects = metrics(c)
     print(f'PASS: trusted lines={n}; revenue={revenue}; current rejects={rejects}')
