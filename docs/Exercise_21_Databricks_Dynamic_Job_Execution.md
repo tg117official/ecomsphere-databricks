@@ -96,11 +96,11 @@ The notebook receives strings via `dbutils.widgets.get`. The dynamic references 
 
 ---
 
-## 4. Add the runtime changes (one copy-paste block)
+## 4. Add the runtime changes (small copy-paste blocks)
 
 ### Step 3 — Update the application and job configuration
 
-This block adds three files and modifies two existing files. It does not rewrite the ingestion, Silver or Gold transformation modules, the CI workflow, or the child job. It checks the expected structure before writing. No separate patch or ZIP is needed.
+The following blocks add three files and modify two existing files. It does not rewrite the ingestion, Silver or Gold transformation modules, the CI workflow, or the child job. The existing-file updates check the expected structure before writing. No separate patch or ZIP is needed.
 
 | File | Purpose |
 |---|---|
@@ -112,24 +112,247 @@ This block adds three files and modifies two existing files. It does not rewrite
 
 **Git Bash — repository root, branch `session21-dynamic-execution`:**
 
+#### Step 3A — Confirm the starting branch and clean state
+
+```bash
+git status -sb
+git branch --show-current
+git log -1 --oneline
+```
+
+**Expected:** `session21-dynamic-execution`, commit `6280212` (or an approved equivalent Session 20 checkpoint), clean working tree. If still on clean `main`, run `git switch -c session21-dynamic-execution` (or `git switch session21-dynamic-execution` if the branch already exists). Do not continue if unexpected local changes exist. Copy each fenced block separately using its copy control; do not copy the Markdown backticks or terminal prompt. Run each block once, in order. If a block fails, stop and inspect the error before proceeding.
+
+#### Step 3B — Create the runtime functions
+
+```bash
+if test -e notebooks/ecomsphere/runtime.py; then
+  echo "File already exists; inspect it before continuing"
+else
+cat > notebooks/ecomsphere/runtime.py <<'PY'
+"""Small runtime values and read-only orchestration checks."""
+from .contracts import SOURCES
+
+# Select three representative datasets, not all seven ingestion inputs.
+SAMPLE = ('customer', 'order_event_log', 'orders')
+ALLOWED = set(SOURCES) | {'order_event_log'}
+
+
+def parse_batch(raw):
+    if raw not in ('1', '2', '3'):
+        raise ValueError('Batch must be 1, 2 or 3')
+    return int(raw)
+
+
+def select_datasets(c):
+    config = c.table('meta', 'pipeline_config')
+    active = [r[0] for r in c.sql(
+        f'SELECT source_object FROM {config} WHERE is_active ORDER BY source_object'
+    ).collect()]
+    # The integrated lab needs all seven datasets; do not change ingestion scope.
+    if len(active) != len(ALLOWED) or set(active) != ALLOWED:
+        raise ValueError('Unexpected active dataset configuration')
+    selected = [name for name in active if name in SAMPLE]
+    c.dbutils.jobs.taskValues.set(key='datasets', value=selected)
+    print(f'Selected datasets: {selected}')
+    return selected
+
+
+def validate_dataset(c, dataset):
+    # Allowlist identifiers before interpolating them into a query.
+    if dataset not in SAMPLE:
+        raise ValueError(f'Unsupported validation dataset: {dataset}')
+    table = c.table('bronze', 'bronze_' + dataset)
+    count = int(c.scalar(f'SELECT count(*) FROM {table}'))
+    # These particular lab fixtures must have Bronze rows in every batch.
+    if count <= 0:
+        raise RuntimeError(f'Empty Bronze fixture: {dataset}')
+    print(f'{dataset}: Bronze rows={count}')
+    return count
+
+
+def publish_reject_count(c):
+    table = c.table('quarantine', 'current_rejects')
+    count = int(c.scalar(f'SELECT count(*) FROM {table}'))
+    c.dbutils.jobs.taskValues.set(key='reject_count', value=count)
+    print(f'reject_count={count}')
+    return count
+
+
+def report_rejects(c, expected):
+    # Summaries only: no raw payloads or customer information in job logs.
+    table = c.table('quarantine', 'current_rejects')
+    rows = c.sql(f"""SELECT source_object, failed_rules, count(*) AS rejected
+      FROM {table} GROUP BY source_object, failed_rules
+      ORDER BY source_object, failed_rules""").collect()
+    if expected <= 0 or sum(int(r[2]) for r in rows) != expected:
+        raise RuntimeError('Quarantine summary does not match task value')
+    for source, rule, count in rows:
+        print(f'{source} | {rule} | {count}')
+    return rows
+PY
+fi
+```
+
+**Expected:** `notebooks/ecomsphere/runtime.py` is available. If the file already exists, inspect it rather than overwriting it.
+
+#### Step 3C — Create the runtime notebook
+
+```bash
+if test -e notebooks/runtime_task.py; then
+  echo "File already exists; inspect it before continuing"
+else
+cat > notebooks/runtime_task.py <<'PY'
+# Databricks notebook source
+# Runtime tasks use the same deployed modules and job parameter as the pipeline.
+import sys
+for name, default in [('stage',''), ('catalog',''), ('prefix',''),
+                      ('batch','1'), ('run_id',''), ('module_path',''),
+                      ('dataset',''), ('reject_count','')]:
+    dbutils.widgets.text(name, default)
+module_path = dbutils.widgets.get('module_path')
+if not module_path.startswith('/Workspace/'):
+    module_path = '/Workspace' + module_path
+sys.path.insert(0, module_path)
+
+from ecomsphere.context import Context
+from ecomsphere.runtime import parse_batch, select_datasets, validate_dataset, report_rejects
+
+c = Context(spark, dbutils, dbutils.widgets.get('catalog'),
+            dbutils.widgets.get('prefix'), dbutils.widgets.get('run_id'),
+            parse_batch(dbutils.widgets.get('batch')))
+stage = dbutils.widgets.get('stage')
+if stage == 'select':
+    select_datasets(c)
+elif stage == 'validate':
+    validate_dataset(c, dbutils.widgets.get('dataset'))
+elif stage == 'report':
+    report_rejects(c, int(dbutils.widgets.get('reject_count')))
+else:
+    raise ValueError(f'Unknown runtime stage: {stage}')
+PY
+fi
+```
+
+**Expected:** `notebooks/runtime_task.py` is available. If the file already exists, inspect it rather than overwriting it.
+
+#### Step 3D — Create the runtime tests
+
+```bash
+if test -e tests/test_runtime.py; then
+  echo "File already exists; inspect it before continuing"
+else
+cat > tests/test_runtime.py <<'PY'
+"""Test runtime routing and task-value contracts without Spark."""
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'notebooks'))
+from ecomsphere.runtime import (ALLOWED, parse_batch, select_datasets,
+                                validate_dataset, publish_reject_count, report_rejects)
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_batch_input(self):
+        self.assertEqual([parse_batch(x) for x in ('1','2','3')], [1,2,3])
+        for invalid in ('4', 'abc', '', '01'):
+            with self.assertRaises(ValueError):
+                parse_batch(invalid)
+
+    def test_metadata_array(self):
+        c = Mock()
+        c.sql.return_value.collect.return_value = [(x,) for x in sorted(ALLOWED)]
+        expected = ['customer', 'order_event_log', 'orders']
+        self.assertEqual(select_datasets(c), expected)
+        c.dbutils.jobs.taskValues.set.assert_called_once_with(key='datasets', value=expected)
+        c.sql.return_value.collect.return_value = [('customer',)]
+        with self.assertRaises(ValueError):
+            select_datasets(c)
+
+    def test_read_only_validation(self):
+        c = Mock()
+        c.scalar.return_value = 2
+        self.assertEqual(validate_dataset(c, 'customer'), 2)
+        c.table.assert_called_once_with('bronze', 'bronze_customer')
+        c.scalar.reset_mock()
+        with self.assertRaises(ValueError):
+            validate_dataset(c, 'unknown')
+        c.scalar.assert_not_called()
+        c.scalar.return_value = 0
+        with self.assertRaises(RuntimeError):
+            validate_dataset(c, 'orders')
+
+    def test_reject_value_and_report(self):
+        c = Mock()
+        for n in (0,2,0):
+            c.scalar.return_value = n
+            self.assertEqual(publish_reject_count(c), n)
+            c.dbutils.jobs.taskValues.set.assert_called_with(key='reject_count', value=n)
+        c.sql.return_value.collect.return_value = [('order_item','ORDER_ITEM_ORDER_REFERENCE',1),
+                                                    ('orders','DQ36_ORDER_TOTAL',1)]
+        self.assertEqual(len(report_rejects(c, 2)), 2)
+        with self.assertRaises(RuntimeError):
+            report_rejects(c, 3)
+PY
+fi
+```
+
+**Expected:** `tests/test_runtime.py` is available. If the file already exists, inspect it rather than overwriting it.
+
+#### Step 3E — Update the existing notebook dispatcher
+
 ```bash
 python -X utf8 - <<'PY'
 from pathlib import Path
-
-# Prepare all edits in memory before writing any application file.
-job = Path('resources/jobs.yml')
-entry = Path('notebooks/task.py')
-yml = job.read_text(encoding='utf-8')
-code = entry.read_text(encoding='utf-8')
-new_paths = [Path('notebooks/ecomsphere/runtime.py'), Path('notebooks/runtime_task.py'), Path('tests/test_runtime.py')]
-if any(p.exists() for p in new_paths):
-    raise SystemExit('Session 21 files already exist; inspect instead of repeating this block.')
 
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise SystemExit('Unexpected baseline near: ' + old.splitlines()[0])
     return text.replace(old, new, 1)
 
+entry = Path('notebooks/task.py')
+code = entry.read_text(encoding='utf-8')
+code = replace_once(code, 'from ecomsphere.context import Context\n', 'from ecomsphere.context import Context\nfrom ecomsphere.runtime import parse_batch, publish_reject_count\n')
+old = '''c = Context(spark,dbutils,dbutils.widgets.get('catalog'),dbutils.widgets.get('prefix'),dbutils.widgets.get('run_id'),int(dbutils.widgets.get('batch')))
+stage = dbutils.widgets.get('stage')'''
+new = '''stage = dbutils.widgets.get('stage')
+# Reject bad input before Context or any table write. The failure handler
+# cannot create a meaningful batch audit row for a non-existent batch.
+try:
+    batch = parse_batch(dbutils.widgets.get('batch'))
+except ValueError:
+    if stage == 'failure':
+        dbutils.notebook.exit('Invalid batch: no pipeline audit row created')
+    raise
+c = Context(spark,dbutils,dbutils.widgets.get('catalog'),dbutils.widgets.get('prefix'),dbutils.widgets.get('run_id'),batch)'''
+code = replace_once(code, old, new)
+code = replace_once(code, '    actions[stage](c)\n', '''    actions[stage](c)
+    if stage == 'silver':
+        # Publish only after Silver and its quarantine snapshot succeed.
+        publish_reject_count(c)
+''')
+compile(code, str(entry), 'exec')
+entry.write_text(code, encoding='utf-8', newline='\n')
+print('Dispatcher updated')
+PY
+```
+
+**Expected:** `Dispatcher updated`.
+
+#### Step 3F — Update the job configuration
+
+```bash
+python -X utf8 - <<'PY'
+from pathlib import Path
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise SystemExit('Unexpected baseline near: ' + old.splitlines()[0])
+    return text.replace(old, new, 1)
+
+job = Path('resources/jobs.yml')
+yml = job.read_text(encoding='utf-8')
 # Preserve the existing reconciliation task, including the optional child job.
 old = '''        - task_key: quality_and_silver
           depends_on:
@@ -213,178 +436,15 @@ yml = replace_once(yml, '''            - task_key: ingest_files
             - task_key: validate_datasets
             - task_key: quality_and_silver
 ''')
-code = replace_once(code, 'from ecomsphere.context import Context\n', 'from ecomsphere.context import Context\nfrom ecomsphere.runtime import parse_batch, publish_reject_count\n')
-old = '''c = Context(spark,dbutils,dbutils.widgets.get('catalog'),dbutils.widgets.get('prefix'),dbutils.widgets.get('run_id'),int(dbutils.widgets.get('batch')))
-stage = dbutils.widgets.get('stage')'''
-new = '''stage = dbutils.widgets.get('stage')
-# Reject bad input before Context or any table write. The failure handler
-# cannot create a meaningful batch audit row for a non-existent batch.
-try:
-    batch = parse_batch(dbutils.widgets.get('batch'))
-except ValueError:
-    if stage == 'failure':
-        dbutils.notebook.exit('Invalid batch: no pipeline audit row created')
-    raise
-c = Context(spark,dbutils,dbutils.widgets.get('catalog'),dbutils.widgets.get('prefix'),dbutils.widgets.get('run_id'),batch)'''
-code = replace_once(code, old, new)
-code = replace_once(code, '    actions[stage](c)\n', '''    actions[stage](c)
-    if stage == 'silver':
-        # Publish only after Silver and its quarantine snapshot succeed.
-        publish_reject_count(c)
-''')
-
-runtime = '''"""Small runtime values and read-only orchestration checks."""
-from .contracts import SOURCES
-
-# Select three representative datasets, not all seven ingestion inputs.
-SAMPLE = ('customer', 'order_event_log', 'orders')
-ALLOWED = set(SOURCES) | {'order_event_log'}
-
-
-def parse_batch(raw):
-    if raw not in ('1', '2', '3'):
-        raise ValueError('Batch must be 1, 2 or 3')
-    return int(raw)
-
-
-def select_datasets(c):
-    config = c.table('meta', 'pipeline_config')
-    active = [r[0] for r in c.sql(
-        f'SELECT source_object FROM {config} WHERE is_active ORDER BY source_object'
-    ).collect()]
-    # The integrated lab needs all seven datasets; do not change ingestion scope.
-    if len(active) != len(ALLOWED) or set(active) != ALLOWED:
-        raise ValueError('Unexpected active dataset configuration')
-    selected = [name for name in active if name in SAMPLE]
-    c.dbutils.jobs.taskValues.set(key='datasets', value=selected)
-    print(f'Selected datasets: {selected}')
-    return selected
-
-
-def validate_dataset(c, dataset):
-    # Allowlist identifiers before interpolating them into a query.
-    if dataset not in SAMPLE:
-        raise ValueError(f'Unsupported validation dataset: {dataset}')
-    table = c.table('bronze', 'bronze_' + dataset)
-    count = int(c.scalar(f'SELECT count(*) FROM {table}'))
-    # These particular lab fixtures must have Bronze rows in every batch.
-    if count <= 0:
-        raise RuntimeError(f'Empty Bronze fixture: {dataset}')
-    print(f'{dataset}: Bronze rows={count}')
-    return count
-
-
-def publish_reject_count(c):
-    table = c.table('quarantine', 'current_rejects')
-    count = int(c.scalar(f'SELECT count(*) FROM {table}'))
-    c.dbutils.jobs.taskValues.set(key='reject_count', value=count)
-    print(f'reject_count={count}')
-    return count
-
-
-def report_rejects(c, expected):
-    # Summaries only: no raw payloads or customer information in job logs.
-    table = c.table('quarantine', 'current_rejects')
-    rows = c.sql(f''' + "\"\"\"" + '''SELECT source_object, failed_rules, count(*) AS rejected
-      FROM {table} GROUP BY source_object, failed_rules
-      ORDER BY source_object, failed_rules''' + "\"\"\"" + ''').collect()
-    if expected <= 0 or sum(int(r[2]) for r in rows) != expected:
-        raise RuntimeError('Quarantine summary does not match task value')
-    for source, rule, count in rows:
-        print(f'{source} | {rule} | {count}')
-    return rows
-'''
-notebook = '''# Databricks notebook source
-# Runtime tasks use the same deployed modules and job parameter as the pipeline.
-import sys
-for name, default in [('stage',''), ('catalog',''), ('prefix',''),
-                      ('batch','1'), ('run_id',''), ('module_path',''),
-                      ('dataset',''), ('reject_count','')]:
-    dbutils.widgets.text(name, default)
-module_path = dbutils.widgets.get('module_path')
-if not module_path.startswith('/Workspace/'):
-    module_path = '/Workspace' + module_path
-sys.path.insert(0, module_path)
-
-from ecomsphere.context import Context
-from ecomsphere.runtime import parse_batch, select_datasets, validate_dataset, report_rejects
-
-c = Context(spark, dbutils, dbutils.widgets.get('catalog'),
-            dbutils.widgets.get('prefix'), dbutils.widgets.get('run_id'),
-            parse_batch(dbutils.widgets.get('batch')))
-stage = dbutils.widgets.get('stage')
-if stage == 'select':
-    select_datasets(c)
-elif stage == 'validate':
-    validate_dataset(c, dbutils.widgets.get('dataset'))
-elif stage == 'report':
-    report_rejects(c, int(dbutils.widgets.get('reject_count')))
-else:
-    raise ValueError(f'Unknown runtime stage: {stage}')
-'''
-tests = '''"""Test runtime routing and task-value contracts without Spark."""
-import sys
-import unittest
-from pathlib import Path
-from unittest.mock import Mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'notebooks'))
-from ecomsphere.runtime import (ALLOWED, parse_batch, select_datasets,
-                                validate_dataset, publish_reject_count, report_rejects)
-
-
-class RuntimeTests(unittest.TestCase):
-    def test_batch_input(self):
-        self.assertEqual([parse_batch(x) for x in ('1','2','3')], [1,2,3])
-        for invalid in ('4', 'abc', '', '01'):
-            with self.assertRaises(ValueError):
-                parse_batch(invalid)
-
-    def test_metadata_array(self):
-        c = Mock()
-        c.sql.return_value.collect.return_value = [(x,) for x in sorted(ALLOWED)]
-        expected = ['customer', 'order_event_log', 'orders']
-        self.assertEqual(select_datasets(c), expected)
-        c.dbutils.jobs.taskValues.set.assert_called_once_with(key='datasets', value=expected)
-        c.sql.return_value.collect.return_value = [('customer',)]
-        with self.assertRaises(ValueError):
-            select_datasets(c)
-
-    def test_read_only_validation(self):
-        c = Mock()
-        c.scalar.return_value = 2
-        self.assertEqual(validate_dataset(c, 'customer'), 2)
-        c.table.assert_called_once_with('bronze', 'bronze_customer')
-        c.scalar.reset_mock()
-        with self.assertRaises(ValueError):
-            validate_dataset(c, 'unknown')
-        c.scalar.assert_not_called()
-        c.scalar.return_value = 0
-        with self.assertRaises(RuntimeError):
-            validate_dataset(c, 'orders')
-
-    def test_reject_value_and_report(self):
-        c = Mock()
-        for n in (0,2,0):
-            c.scalar.return_value = n
-            self.assertEqual(publish_reject_count(c), n)
-            c.dbutils.jobs.taskValues.set.assert_called_with(key='reject_count', value=n)
-        c.sql.return_value.collect.return_value = [('order_item','ORDER_ITEM_ORDER_REFERENCE',1),
-                                                    ('orders','DQ36_ORDER_TOTAL',1)]
-        self.assertEqual(len(report_rejects(c, 2)), 2)
-        with self.assertRaises(RuntimeError):
-            report_rejects(c, 3)
-'''
-# Check Python syntax before making any changes.
-for name, value in [('task.py',code), ('runtime.py',runtime), ('runtime_task.py',notebook), ('test_runtime.py',tests)]:
-    compile(value, name, 'exec')
-for p, value in [(job,yml), (entry,code), *zip(new_paths,(runtime,notebook,tests))]:
-    p.write_text(value, encoding='utf-8', newline='\n')
-print('Session 21 runtime update applied')
+job.write_text(yml, encoding='utf-8', newline='\n')
+print('Job configuration updated')
 PY
 ```
 
-**Expected:** `Session 21 runtime update applied`. If the expected baseline check fails, stop rather than forcing it; inspect your local differences. Do not repeat the update after it succeeds.
+**Expected:** `Job configuration updated`.
+
+
+**Before continuing:** all five file updates must be complete. If an expected baseline check fails, stop rather than forcing it; inspect your local differences. Do not repeat a successful block.
 
 ```bash
 git status --short
@@ -687,6 +747,20 @@ python -X utf8 -m unittest discover -s tests -v
 ```
 
 **Expected:** synchronized clean `main`, 14 passing tests on the reference baseline.
+
+### Step 14 — Create the completed Session 21 baseline ZIP
+
+Only after the PR is merged and the ten original plus four new tests pass on clean `main`, export the committed application. The ZIP contains tracked files, not local bundle state or workspace data. Review tracked files for credentials before distributing.
+
+```bash
+ZIP_DIR="/d/TG117/Projects/ecomsphere-baselines"
+mkdir -p "$ZIP_DIR"
+git archive --format=zip --output="$ZIP_DIR/Session_21_EcomSphere_Baseline.zip" HEAD
+ls -lh "$ZIP_DIR/Session_21_EcomSphere_Baseline.zip"
+git rev-parse HEAD
+```
+
+**Expected:** one ZIP representing the completed Session 21 commit, ready for Session 22.
 
 ### Restart and troubleshooting
 
