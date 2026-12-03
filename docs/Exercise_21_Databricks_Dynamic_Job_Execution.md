@@ -1,16 +1,38 @@
 # Session 21 — EcomSphere: Job Parameters, Task Values and Dynamic Execution
 
-## 1. What we will learn
+## 1. Today’s learning map — what to observe
 
 **Engineering objective:** let runtime data decide which work Databricks performs, while preserving the pipeline's reconciliation and CDC commit boundary.
 
-- **Bundle variable:** deployment-time configuration, e.g. which catalog the job uses.
-- **Job parameter:** input shared across a job run, e.g. batch number.
-- **Task parameter:** input for one task, e.g. the dataset it checks.
-- **Dynamic value reference:** a placeholder Databricks resolves at runtime, e.g. `{{job.run_id}}`.
-- **Task value:** a small JSON-compatible result published by a task, e.g. the current reject count.
-- **If/Else:** choose a branch using a business condition. Unlike Run If, which checks task execution status, it compares actual values.
-- **For Each:** run the same nested task for each item in an input array. Databricks manages iterations and concurrency.
+### A. Parameters — how values enter the application
+
+- **Bundle variables:** select the deployment environment (catalog and schema prefix).
+- **Job parameters:** supply the inputs for a particular run (batch and failure switch).
+- **Task parameters:** give each task its own responsibility or input (stage, dataset).
+- **Notebook widgets:** receive the actual parameter values in Python.
+- **Parameter precedence:** understand which value wins if parameter names collide.
+- **Dynamic value references:** let Databricks resolve run IDs and upstream outputs automatically.
+
+### B. Task communication — how values move between tasks
+
+- **Task values:** publish small results such as a dataset array or reject count.
+- **Producer and consumer:** identify which task creates a value and which task uses it.
+- **Parameter validation:** reject invalid input before any data processing begins.
+
+### C. Orchestration — how the execution path changes
+
+- **For Each:** execute the same notebook once per element of a runtime array.
+- **Concurrency:** control how many iterations can run at once.
+- **If/Else:** choose a path using a business condition, such as whether rejects exist.
+- **Run If:** gate tasks using upstream execution status, not a business value.
+
+| What students will observe | Evidence in the job run |
+|---|---|
+| Correct deployment environment | Catalog and prefix in deployed task parameters |
+| Runtime input | `batch=4` fails early; valid batches use the same deployed job |
+| Task-to-task communication | `datasets` and `reject_count` in task outputs |
+| Dynamic iteration | Three nested task executions with different inputs |
+| Dynamic branching | Report excluded → executed → excluded |
 
 Task values carry small pieces of control information, not entire business datasets. Their JSON representation must fit within 48 KiB per value. Delta tables remain the persistent source of business data and audit history.
 
@@ -42,7 +64,7 @@ python -X utf8 -m unittest discover -s tests -v
 grep -E 'task_key: (ingest_relational|ingest_files|reconciliation|finalize)' resources/jobs.yml
 ```
 
-**Expected:** synchronized `main`, ten passing tests, `ingest_relational` and `ingest_files` present. Reconciliation may be a notebook or a Run Job task; both are supported. If there are eight tests or a single `bronze_ingestion` task, stop: this is not the required Session 20 baseline.
+**Expected:** synchronized `main`, ten passing tests (the verified code checkpoint is `6280212`; later documentation-only commits such as `3e45cda` are acceptable), `ingest_relational` and `ingest_files` present. Reconciliation may be a notebook or a Run Job task; both are supported. If there are eight tests or a single `bronze_ingestion` task, stop: this is not the required Session 20 baseline.
 
 ```bash
 git branch backup/session21-baseline-$(date +%Y%m%d-%H%M%S) HEAD
@@ -70,27 +92,105 @@ export CATALOG=cl_ex_21
 export PREFIX=ecomsphere17_s21
 export BUNDLE_VARS="catalog=$CATALOG,prefix=$PREFIX"
 databricks --version
-databricks current-user me
+databricks current-user me -p FREE
 ```
 
 **Expected:** intended Free Edition workspace and correct user. The catalog name must be an existing simple SQL identifier. Free Edition allows at most five concurrent job tasks per account and has compute quotas; the loop uses concurrency two. Actual overlap is not guaranteed. Keep other jobs idle.
 
 ---
 
-## 3. Scenario 1 — Understand the runtime configuration
+## 3. Scenario 1 — Follow a value from deployment to execution
 
-| Input | Example | Resolved when? | Consumer |
-|---|---|---|---|
-| Bundle variable | `${var.catalog}` | Bundle deployment | Notebook parameter `catalog` |
-| Job parameter | `batch=2` | Job run | All notebook tasks |
-| Task parameter | `stage: silver` | Task configuration | Existing dispatcher |
-| Dynamic reference | `{{job.run_id}}` | Job run | Pipeline audit ID |
-| Task value reference | `{{tasks.quality_and_silver.values.reject_count}}` | After Silver runs | If/Else and report |
-| Iteration reference | `{{input}}` | Each loop iteration | Dataset validator |
+### Concept 1 — Bundle variables: where will the job write?
 
-Job parameters are pushed down automatically to notebook tasks. If a job parameter and a notebook task parameter share the same name, the job parameter takes precedence. Avoid reusing the names `stage`, `dataset`, or `reject_count` as job parameters in this application.
+A bundle variable is an input to the **deployment configuration**. Here `catalog` and `prefix` identify the target data namespace; we need not edit the job YAML for each environment.
 
-The notebook receives strings via `dbutils.widgets.get`. The dynamic references belong in YAML or job UI configuration, not directly in Python expressions. `dbutils.jobs.taskValues.set` publishes a typed value from a Python notebook during a job run.
+**Trace the actual EcomSphere configuration** (read-only excerpts, not cells to execute):
+
+| Location | Expression or value | Purpose |
+|---|---|---|
+| `databricks.yml` | `variables: catalog, prefix` | Declare configurable inputs |
+| Git Bash | `--var="$BUNDLE_VARS"` | Supply `catalog=cl_ex_21,prefix=ecomsphere17_s21` |
+| `resources/jobs.yml` | `catalog: ${var.catalog}` | Substitute during deployment |
+| Deployed task | `catalog: cl_ex_21` | Stored configuration |
+| `notebooks/task.py` | `dbutils.widgets.get('catalog')` | Read the supplied string |
+
+```mermaid
+flowchart LR
+ A[CLI: catalog=cl_ex_21] --> B[Bundle substitution]
+ B --> C[Deploy: catalog=cl_ex_21]
+ C --> D[Notebook widget]
+ D --> E[Context builds table names]
+```
+
+**Key distinction:** changing `--var` at run time does not rewrite a previously deployed job. Deploy again, then check the actual remote task parameters. Otherwise an apparently new Batch 1 could run against an older catalog with Batch 2 already committed.
+
+### Concept 2 — Job parameters: what should this run process?
+
+A job parameter applies to a specific job run. `batch` is declared with default `"1"`; `demo_fail` defaults to `"NO"`. Running with `--params batch=2,demo_fail=NO` overrides the defaults for that run, without deploying again.
+
+```mermaid
+flowchart LR
+ A[Run: batch=2] --> B[Job parameter]
+ B --> C[Setup: batch=2]
+ B --> D[Silver: batch=2]
+ B --> E[Finalize: batch=2]
+```
+
+Databricks automatically pushes job parameters down to notebook tasks that accept key-value parameters. All these tasks therefore receive the same batch. A dynamic reference such as `{{job.parameters.batch}}` can explicitly reference a job parameter where needed; this application uses automatic pushdown for `batch` instead.
+
+### Concept 3 — Task parameters and notebook widgets: what should this task do?
+
+A task parameter belongs to an individual task. The existing dispatcher receives a different `stage` from each task, even though the tasks execute the same notebook.
+
+| Task | `stage` | `batch` during Batch 2 |
+|---|---|---|
+| `setup` | `setup` | `2` |
+| `quality_and_silver` | `silver` | `2` |
+| `finalize` | `finalize` | `2` |
+
+```yaml
+# Existing task configuration (excerpt)
+base_parameters:
+  stage: silver
+  catalog: ${var.catalog}
+  prefix: ${var.prefix}
+  run_id: "{{job.run_id}}"
+```
+
+```python
+# Inside the notebook: widgets expose the supplied values as strings.
+stage = dbutils.widgets.get('stage')
+batch = dbutils.widgets.get('batch')
+```
+
+**Precedence:** for notebook tasks, a job parameter overrides a same-named task parameter; the widget default is the fallback if no value is supplied. For example, a hypothetical task `batch: "1"` would receive `"2"` during a run with job parameter `batch=2`. Do not add that conflicting parameter. Keep `stage`, `dataset` and `reject_count` task-specific.
+
+### Concept 4 — Dynamic value references: who resolves the placeholder?
+
+Databricks resolves runtime references written in double braces. They are configuration expressions, not executable Python expressions.
+
+| Reference | Resolves to | Purpose |
+|---|---|---|
+| `{{job.run_id}}` | Numeric run identifier (passed as a string to widgets) | Correlate audit and pipeline records |
+| `{{job.parameters.batch}}` | Selected job parameter | Explicit runtime parameter reference when needed |
+| `{{tasks.select_datasets.values.datasets}}` | Array published by selector | Drive the For Each task |
+| `{{tasks.quality_and_silver.values.reject_count}}` | Count published by Silver | Drive the condition and report |
+| `{{input}}` | One item of a For Each array | Identify the nested task's dataset |
+
+`${var.catalog}` is a **bundle substitution** resolved during deployment; `{{job.run_id}}` is a **dynamic reference** resolved during execution. The latter is not known when we deploy.
+
+### Quick comparison — input, output and lifetime
+
+| Mechanism | Direction | When determined |
+|---|---|---|
+| Bundle variable | Developer → deployed configuration | Deployment |
+| Job parameter | Caller → job and notebook tasks | Run start |
+| Task parameter | Job configuration → individual task | Task execution |
+| Task value | Producer task → downstream consumer | After the producer publishes |
+| Delta table | Writer → readers, including later jobs | Persistent storage |
+
+The goal is to choose the right mechanism, not to pass all information through parameters.
 
 **Before:** both ingestion tasks finish, Silver processes trusted data, Gold builds serving tables, reconciliation validates them, and finalization commits the watermark. Current rejects already exist in a Delta table; the job does not yet use their count to control reporting.
 
@@ -121,6 +221,8 @@ git log -1 --oneline
 ```
 
 **Expected:** `session21-dynamic-execution`, commit `6280212` (or an approved equivalent Session 20 checkpoint), clean working tree. If still on clean `main`, run `git switch -c session21-dynamic-execution` (or `git switch session21-dynamic-execution` if the branch already exists). Do not continue if unexpected local changes exist. Copy each fenced block separately using its copy control; do not copy the Markdown backticks or terminal prompt. Run each block once, in order. If a block fails, stop and inspect the error before proceeding.
+
+> **Concept focus — publish a task value, not a dataset.** `runtime.py` will publish two small values: an array of three dataset names and an integer reject count. The underlying Bronze and quarantine records remain in Delta tables. These values control the work; they do not replace business data.
 
 #### Step 3B — Create the runtime functions
 
@@ -194,6 +296,8 @@ fi
 ```
 
 **Expected:** `notebooks/ecomsphere/runtime.py` is available. If the file already exists, inspect it rather than overwriting it.
+
+> **Concept focus — consume task parameters through widgets.** The same notebook receives `stage=select`, `stage=validate` or `stage=report`; `dataset` and `reject_count` provide task-specific inputs. `parse_batch` converts a validated widget string into an integer.
 
 #### Step 3C — Create the runtime notebook
 
@@ -340,6 +444,8 @@ PY
 
 **Expected:** `Dispatcher updated`.
 
+> **Concept focus — connect producers to consumers.** The job YAML connects selector output to For Each Inputs, each loop item to `dataset`, and Silver output to the conditional reporting branch. Dependencies make sure a value is produced before a consumer tries to read it. A dynamic reference alone is not a substitute for declaring a dependency.
+
 #### Step 3F — Update the job configuration
 
 ```bash
@@ -479,14 +585,16 @@ The core failure handler still covers all core tasks, including the metadata sel
 
 ### Step 5 — Deploy the updated job
 
+**Concept checkpoint — validate vs deploy vs run.** `validate` checks configuration, `deploy` updates workspace code and job definitions, `run` executes the deployed job. Only deployment applies the new catalog and prefix in this configuration. Every workspace command below explicitly selects `-p FREE` so a different configured Azure workspace is not used accidentally.
+
 ```bash
-databricks bundle validate -t dev --var="$BUNDLE_VARS"
+databricks bundle validate -t dev -p FREE --var="$BUNDLE_VARS"
 ```
 
 **Expected:** successful validation, no relevant warnings. If the CLI rejects `for_each_task`, `condition_task`, or a dynamic reference, inspect the error and CLI version before deploying. Do not manually edit the deployed job to bypass bundle validation.
 
 ```bash
-databricks bundle deploy -t dev --var="$BUNDLE_VARS"
+databricks bundle deploy -t dev -p FREE --var="$BUNDLE_VARS"
 ```
 
 **Workspace → Jobs & Pipelines → open the deployed EcomSphere pipeline → Tasks.** Development mode can prefix the job's visible name. Confirm the task graph and that the notebook parameters point to `cl_ex_21` and `ecomsphere17_s21`. Inspect these task definitions:
@@ -499,7 +607,32 @@ databricks bundle deploy -t dev --var="$BUNDLE_VARS"
 | `has_rejects` | If/Else: reject count `>` 0; depends on Silver and finalize |
 | `quarantine_report` | Depends on `has_rejects` outcome true |
 
-Passing different `--var` values to `bundle run` alone does not update an already deployed job. Deploy again if the catalog or prefix changes.
+### Mandatory checkpoint — verify the remote deployment, not just local YAML
+
+```bash
+echo "$BUNDLE_VARS"
+databricks bundle summary -t dev -p FREE --var="$BUNDLE_VARS"
+```
+
+Use the returned job links to open the pipeline and reset job. Check their actual task parameters in **Jobs & Pipelines → job → Tasks → select notebook task**. For the pipeline, inspect `setup` and the new tasks (including the nested notebook in For Each); for the reset job, inspect `reset`.
+
+If using the CLI, obtain each numeric job ID from the corresponding job URL (IDs differ by workspace), then inspect the deployed JSON:
+
+```bash
+read -r -p "Pipeline job ID: " PIPELINE_JOB_ID
+read -r -p "Reset job ID: " RESET_JOB_ID
+databricks jobs get "$PIPELINE_JOB_ID" -p FREE -o json
+databricks jobs get "$RESET_JOB_ID" -p FREE -o json
+```
+
+| Remote evidence | Required before running |
+|---|---|
+| Notebook `base_parameters.catalog` in both jobs | `cl_ex_21` |
+| Notebook `base_parameters.prefix` in both jobs | `ecomsphere17_s21` |
+| Pipeline task keys | `select_datasets`, `validate_datasets`, `has_rejects`, `quarantine_report` present |
+| For Each nested task | `validate_one_dataset`, `dataset: {{input}}` |
+
+**Stop if anything differs.** Verify the local changes and 14 tests, re-export the intended `BUNDLE_VARS`, redeploy with `-p FREE`, and check again. If using an alternative fresh prefix, the remote values and SQL queries must match that prefix instead. Do not run or reset a job pointing at an older session.
 
 ---
 
@@ -509,10 +642,12 @@ Passing different `--var` values to `bundle run` alone does not update an alread
 
 The application's fixtures support batches 1, 2 and 3. The new `parse_batch` rejects any other string before a task constructs its application Context. The failure handler exits without trying to audit a nonexistent batch.
 
+**Concept focus — parameter validation.** Widgets deliver strings; `parse_batch` accepts only `"1"`, `"2"`, `"3"`. This is an input contract, separate from the watermark rule that determines which valid batch can run next. For example, `"4"` is invalid input; `"1"` is valid input but may violate the sequence if Batch 2 is already committed.
+
 **Before:** fresh namespace, no initialized tables.
 
 ```bash
-databricks bundle run -t dev --var="$BUNDLE_VARS" \
+databricks bundle run -t dev -p FREE --var="$BUNDLE_VARS" \
   --params batch=4,demo_fail=NO ecomsphere_pipeline
 ```
 
@@ -527,7 +662,7 @@ SHOW SCHEMAS IN cl_ex_21;
 ### Step 7 — Run Batch 1 with a valid input
 
 ```bash
-databricks bundle run -t dev --var="$BUNDLE_VARS" \
+databricks bundle run -t dev -p FREE --var="$BUNDLE_VARS" \
   --params batch=1,demo_fail=NO ecomsphere_pipeline
 ```
 
@@ -538,6 +673,24 @@ databricks bundle run -t dev --var="$BUNDLE_VARS" \
 ---
 
 ## 6. Scenario 3 — Metadata-driven For Each and task values
+
+### Concept 5 — Task values: producer → consumer
+
+A task value is a small JSON-compatible output saved by Databricks for use within the same job run. It is published using `dbutils.jobs.taskValues.set(key=..., value=...)` from a Python notebook task. A downstream task uses a dynamic reference to consume it.
+
+| Producer task | Published key | Example value | Consumer |
+|---|---|---|---|
+| `select_datasets` | `datasets` | `["customer", "order_event_log", "orders"]` | `validate_datasets` |
+| `quality_and_silver` | `reject_count` | `2` | `has_rejects`, `quarantine_report` |
+
+```mermaid
+flowchart LR
+ A[Selector reads metadata] --> B[Publish datasets array]
+ B --> C[For Each resolves Inputs]
+ C --> D[Nested task receives dataset widget]
+```
+
+A task value is not a Python variable shared between notebook sessions. Databricks stores the small published value and resolves the reference for the consumer. Use Delta tables for persistent datasets and history; use task values for counts, flags, IDs and small arrays.
 
 ### Step 8 — Inspect the dataset array and the nested tasks (Batch 1 run)
 
@@ -565,6 +718,33 @@ Selected datasets: ['customer', 'order_event_log', 'orders']
 
 The For Each Inputs field resolves the task value into a JSON array, not a string containing Python syntax. `{{input}}` is each individual string, not the entire array.
 
+### Concept 6 — For Each: one definition, many executions
+
+```yaml
+# Relevant configuration excerpt (not a separate update)
+for_each_task:
+  inputs: "{{tasks.select_datasets.values.datasets}}"
+  concurrency: 2
+  task:
+    task_key: validate_one_dataset
+    notebook_task:
+      base_parameters:
+        dataset: "{{input}}"
+```
+
+```mermaid
+flowchart LR
+ A[Three dataset names] --> B[For Each parent]
+ B --> C[customer]
+ B --> D[order_event_log]
+ B --> E[orders]
+ C --> F[Silver waits for parent]
+ D --> F
+ E --> F
+```
+
+`concurrency: 2` is a ceiling on simultaneous iterations, not a guaranteed execution order or two simultaneous runs of the whole pipeline. `max_concurrent_runs: 1` still restricts the parent job to one run at a time.
+
 Select `validate_datasets` in the run graph and inspect its iterations. Select each iteration to see the nested notebook logs. The task reads the supplied name via `dbutils.widgets.get('dataset')` and checks its Bronze table has rows. This positive-count rule is specific to our nonempty fixtures; a real incremental pipeline may validly have zero new rows.
 
 | Iteration input | Batch 1 expected log |
@@ -582,6 +762,19 @@ Concurrency 2 permits up to two iterations at once; the third becomes eligible w
 | Concurrency implemented in code | Concurrency configured in YAML |
 
 We deliberately avoid parallel writes to the shared relational load-control table. Our loop is read-only.
+
+### Concept 7 — Pass an integer between tasks and make a decision
+
+```mermaid
+flowchart LR
+ A[Silver counts current rejects] --> B[Publish reject_count]
+ B -. value .-> C{has_rejects > 0?}
+ D[Finalize succeeds] --> C
+ C -- true --> E[Report receives reject_count]
+ C -- false --> F[Report excluded]
+```
+
+The producer is Silver. `has_rejects` consumes its count for the decision, while `quarantine_report` receives the same count as its `reject_count` widget parameter when the condition is true. The condition waits for both Silver and successful finalization. The report reads the actual grouped rejects from Delta and verifies its count against the passed value.
 
 ### Step 9 — Inspect the reject-count task value and the false branch
 
@@ -610,12 +803,23 @@ FROM cl_ex_21.ecomsphere17_s21_gold.fact_sales_order_item;
 
 ## 7. Scenario 4 — Conditional reporting on Batch 2
 
+### Concept 8 — Run If vs If/Else
+
+| Feature | Run If | If/Else |
+|---|---|---|
+| Evaluates | Upstream execution statuses | Values and expressions |
+| EcomSphere example | `ALL_SUCCESS` before Silver; `AT_LEAST_ONE_FAILED` for core failure handler | `reject_count > 0` |
+| False or unmet condition | Task does not run | Non-selected branch does not run |
+| Purpose | Dependency and failure control | Business-driven branching |
+
+The report task has `depends_on: has_rejects` with `outcome: "true"`. In Batch 1 a false outcome excludes the report; in Batch 2 the true outcome activates it. An excluded report is expected behavior, not a failure. The core pipeline commits first; a later reporting failure can affect the overall job status but does not roll back the watermark.
+
 ### Step 10 — Run the next batch and observe a true condition
 
 **Before:** Batch 1 succeeded and committed. Run Batch 2 only after it completes; do not overlap batches.
 
 ```bash
-databricks bundle run -t dev --var="$BUNDLE_VARS" \
+databricks bundle run -t dev -p FREE --var="$BUNDLE_VARS" \
   --params batch=2,demo_fail=NO ecomsphere_pipeline
 ```
 
@@ -676,7 +880,7 @@ The quarantine report is an operational summary; it does not fix or delete rejec
 **Before:** Batch 2 succeeded and committed. The source simulator corrects the rejected order in Batch 3.
 
 ```bash
-databricks bundle run -t dev --var="$BUNDLE_VARS" \
+databricks bundle run -t dev -p FREE --var="$BUNDLE_VARS" \
   --params batch=3,demo_fail=NO ecomsphere_pipeline
 ```
 
@@ -773,6 +977,9 @@ git rev-parse HEAD
 | Core task fails | Inspect the task logs and pending batch; correct the problem and repair the failed core run before advancing. |
 | Report fails after finalize | Core batch may already be committed. Inspect audit and watermark; repair reporting before a later batch overwrites the current snapshot. |
 | Need a new rehearsal | Prefer an unused dedicated prefix and redeploy; do not delete earlier tables or checkpoint files independently. |
+| CLI attempts Azure workspace or OAuth endpoint lookup fails | Use `-p FREE` explicitly and verify `databricks current-user me -p FREE`; check profile authentication and connectivity if still failing. |
+| Batch 1 reports `committed=2` | Inspect deployed catalog/prefix and task graph before changing anything. Redeploy if still targeting Session 20. If the correct namespace already contains committed data, select a fresh prefix for a new demonstration. |
+| Reset refuses ownership or confirmation | Do not bypass the guard. Inspect the actual reset job catalog/prefix and ownership marker; use a fresh dedicated namespace if needed. |
 
 **Active recall**
 
@@ -781,6 +988,11 @@ git rev-parse HEAD
 3. What is the difference between the For Each parent, nested task and Python loop, and why does Silver depend on the parent?
 
 ### References
+
+- [Bundle substitutions and variables](https://docs.databricks.com/aws/en/dev-tools/bundles/variables)
+- [Configure job parameters in bundles](https://docs.databricks.com/aws/en/dev-tools/bundles/job-parameters)
+- [Bundle CLI commands](https://docs.databricks.com/aws/en/dev-tools/cli/bundle-commands)
+- [Control job task flow](https://docs.databricks.com/aws/en/jobs/control-flow)
 
 - [Job parameters](https://docs.databricks.com/aws/en/jobs/job-parameters)
 - [Task parameters](https://docs.databricks.com/aws/en/jobs/task-parameters)
