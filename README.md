@@ -1,9 +1,45 @@
-# EcomSphere — Session 17 Databricks lab
+# EcomSphere — Databricks training code
 
-Deployable, serverless notebook-task training slice with six relational source tables and one JSON event feed. The job initializes the lab namespace, generates three deterministic batches, uses Delta query-based CDC and Auto Loader with an AvailableNow trigger, validates and models sales, reconciles and commits watermarks. No external cloud account is required.
+One folder for each session. Each folder has the finished code and the lesson document:
 
-The full schema and DQ catalog in `config/` describe the wider EcomSphere project. They are reference contracts, not a claim that all 56 tables and 50 rules are implemented. This lab uses reduced Silver/Gold projections, selected DQ classifications and one customer SCD2 dimension. No production JDBC, real ADLS, full rule engine, wheel or CD workflow is included yet.
+```
+s17/  code/  doc/
+s18/  code/
+s19/  code/  doc/
+...
+```
 
-Start with the accompanying student guide. Use a dedicated catalog/prefix; run batches 1, 2, 3 serially. Never run the reset job while the pipeline is active.
+- `sNN/code` is the project as it stands at the end of session NN. It is a complete, runnable copy.
+- `sNN/doc` is the lesson document for that session.
+- New sessions are added to this repository as they are taught.
 
-Local fixture checks: `python -m unittest discover -s tests -v`.
+## Get the code (once)
+
+1. Clone the repository:
+
+   ```bash
+   git clone https://github.com/tg117official/ecomsphere-databricks.git
+   cd ecomsphere-databricks
+   ```
+
+## Get new sessions
+
+1. Make sure you are on `main`, then update it:
+
+   ```bash
+   git switch main
+   git pull
+   ```
+
+## Work on a session
+
+This repository is read-only for students. Only the trainer adds content.
+
+1. Do not work on `main`. Start each session on your own branch, for example `git switch -c s23-work`.
+2. The session document tells you which folder to copy first. For example, Session 23 starts with a copy of `s22/code`.
+3. Your own changes stay on your branch, so `git pull` on `main` never clashes with them.
+4. Sessions that use GitHub Actions need a repository you own. The session document shows how to add it as a second remote named `mine`. You push to `mine`, never to this repository.
+
+## Checks
+
+The `S19 CI` workflow runs the unit tests of every session folder when its code changes.

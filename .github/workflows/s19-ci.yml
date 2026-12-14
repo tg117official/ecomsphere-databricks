@@ -1,0 +1,47 @@
+name: S19 CI
+
+# Test every session folder when its code changes, and on request.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['s*/code/**', '.github/workflows/s19-ci.yml']
+  push:
+    branches: [main]
+    paths: ['s*/code/**', '.github/workflows/s19-ci.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Checks for ${{ matrix.session }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        session: [s17, s18, s19, s20, s21, s22]
+    defaults:
+      run:
+        working-directory: ${{ matrix.session }}/code
+    steps:
+      # Obtain the source revision associated with this workflow run.
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Match the Python 3.12 major/minor runtime used by the lab.
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      # Detect Python syntax errors without executing application jobs.
+      - name: Check Python syntax
+        run: python -X utf8 -m compileall -q notebooks tests
+
+      # Execute all local tests and propagate a nonzero exit code on failure.
+      - name: Run application tests
+        run: python -X utf8 -m unittest discover -s tests -v
