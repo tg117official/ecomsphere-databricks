@@ -1,16 +1,21 @@
 # EcomSphere — Databricks training code
 
-One folder for each session. Each folder has the finished code and the lesson document:
+One folder for each session. Each folder holds the lesson and the finished code:
 
 ```
-s17/  code/  doc/
-s18/  code/
-s19/  code/  doc/
-...
+s17-run-and-explore/
+  lesson.md        the lesson document
+  CHANGES.md       what is new in this session
+  code/            the full runnable project
+s18-deploy-and-assignment/
+s19-ci-github-actions/
+s20-job-orchestration/
+s21-dynamic-execution/
+s22-scheduling/
 ```
 
-- `sNN/code` is the project as it stands at the end of session NN. It is a complete, runnable copy.
-- `sNN/doc` is the lesson document for that session.
+- `code/` is the project as it stands at the end of the session. It is a complete, runnable copy.
+- `CHANGES.md` lists the files that changed from the previous session.
 - New sessions are added to this repository as they are taught.
 
 ## Get the code (once)
@@ -56,10 +61,10 @@ You push your work to your own private GitHub repository, never to this one.
 This repository is read-only for students. Only the trainer adds content.
 
 1. Do not work on `main`. Start each session on your own branch, for example `git switch -c s23-work`.
-2. The session document tells you which folder to copy first. For example, Session 23 starts with a copy of `s22/code`.
+2. The lesson tells you which folder to copy first. For example, Session 23 starts with a copy of the Session 22 `code` folder.
 3. Your own changes stay on your branch, so `git pull` on `main` never clashes with them.
 4. Sessions that use GitHub Actions run in your private repository (`mine`). You push to `mine`, never to this repository.
 
 ## Checks
 
-The `S19 CI` workflow runs the unit tests of every session folder when its code changes.
+The `S19 CI` workflow (`.github/workflows/s19-ci.yml`) runs the unit tests of every session folder when its code changes. Workflows live only at the top of the repository, because GitHub does not run workflows from subfolders.
