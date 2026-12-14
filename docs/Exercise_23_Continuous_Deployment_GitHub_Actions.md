@@ -1,96 +1,126 @@
-# Session 23 — EcomSphere: Continuous Deployment using GitHub Actions
+# Session 23 — Continuous deployment with GitHub Actions
 
-**Goal:** After reviewed code reaches `main`, GitHub automatically tests it, validates the Databricks bundle and deploys that exact version. If the checks fail, deployment must not start.
+**60 minutes · GitHub Actions, GitHub CLI, Databricks CLI, Databricks bundle**
 
-## 1. What we will learn
+## Today at a glance
 
-| Concept | Simple meaning | Where to demonstrate |
+**The problem**
+
+- GitHub already tests your pull requests, but a person still deploys by hand after the merge.
+- Nothing records which revision is deployed, and untested code can reach the workspace.
+
+**What you build**
+
+- A GitHub workflow, `cd.yml`, that tests the merged code, validates the bundle, and deploys it.
+- A separate `cd_lab` target that tags the deployed jobs with the release SHA.
+
+**What you will see**
+
+| Run | What happens | Result |
 |---|---|---|
-| Continuous Integration (CI) | Automatically check code changes. | `.github/workflows/ci.yml` → `verify` |
-| Continuous Delivery | Keep a tested change ready for release; deployment may require approval. | PR checks and release controls |
-| Continuous Deployment (CD) | Automatically deploy eligible changes after checks pass. | `.github/workflows/cd.yml` |
-| Runner | The machine executing the workflow. | `runs-on: ubuntu-latest` |
-| Workflow trigger | The event that starts the workflow. | `on: push`, `workflow_dispatch` |
-| Secret | A sensitive credential, such as a token. | GitHub → Settings → Secrets and variables → Actions |
-| Variable | Ordinary configuration, such as the target catalog. | Same page → Variables |
-| Deployment gate | A check that must pass before deployment. | `needs: verify` and `if` |
-| Deployment concurrency | Prevent two CD workflows from deploying to the same target at once. | `concurrency` |
+| Push to `main` | Tests pass, then the bundle deploys | 14 tests pass. Two jobs named `[s23-cd ...` exist. Their `release_sha` tag equals the run's commit |
+| Manual run, `demo_block_deploy` on | The last verify step fails on purpose | Verify is red. Deploy is skipped |
+| Manual run, `demo_block_deploy` off | Tests pass again | Deploy runs again, or is skipped on the gate-only path |
 
-### One-hour lesson flow
+**Approaches, one after the other**
 
-| Time | Activity | Evidence |
-|---:|---|---|
-| 5 min | CI vs CD, runner and deployment identity | Explain the before/after flow |
-| 10 min | Connect GitHub to the learning workspace | Correct host, credential and target inputs |
-| 15 min | Add target and workflow, validate locally | Two changed files; 14 tests pass |
-| 15 min | PR, merge and automatic deployment | Successful CD run and actual deployed release SHA |
-| 10 min | Demonstrate blocked deployment and retry | Verification failure; deployment skipped |
-| 5 min | Disable demo automation, archive and recap | Paused schedule, clean Git state |
-| **60 min** | | |
+| Approach | What it is | What it still can't do |
+|---|---|---|
+| **1. Deploy by hand.** What you have done so far. | You run `databricks bundle deploy` from your laptop. | Nothing stops untested code. Nothing records the revision. |
+| **2. Test first, then deploy by hand.** What you have done so far. | CI checks the pull request. You deploy yourself after the merge. | Deployment waits for a person. The deployed version is a guess. |
+| **3. Deploy automatically after the tests pass.** Steps 5–17. | GitHub tests the merged revision, deploys it to `cd_lab`, and tags it with the SHA. | It uses a personal token and one target. Service-principal sign-in and Dev-to-Test promotion come later. |
 
-Complete the baseline and authentication readiness checks before the timed class. Runner availability, approval and workspace API response times vary. Use waiting time to discuss the FAQ. No Spark job execution is needed today.
+| Time | What you do | Section |
+|---|---|---|
+| 0–5 min | Read the problem, the terms, and the plan | [What you will build](#what-you-will-build) |
+| 5–15 min | Connect GitHub to the workspace | [Step 5](#step-5--create-the-lesson-catalog-live-path) |
+| 15–30 min | Add the target and the workflow, then verify locally | [Step 7](#step-7--add-the-cd_lab-target) |
+| 30–45 min | Open the pull request, merge, and check the deployment | [Step 11](#step-11--push-the-branch-and-open-the-pull-request) |
+| 45–55 min | Block a deployment, then run the gate again | [Step 14](#step-14--block-a-deployment-on-purpose) |
+| 55–60 min | Switch CD off and save the baseline | [Step 16](#step-16--switch-cd-off-and-clean-up) |
 
----
+Do Steps 1–4 before the hour. They check your code and your sign-in options.
 
-## 2. Understand the problem before writing YAML
+## What you will build
 
-### Before — CI is automated; deployment is manual
+| Object | What it is | Why it exists |
+|---|---|---|
+| `.github/workflows/cd.yml` | A new GitHub workflow | Tests a merged revision and deploys exactly that revision |
+| `cd_lab` in `databricks.yml` | A new bundle target | Keeps today's jobs apart from the `dev` jobs |
+| `release_sha` in `databricks.yml` | A new bundle variable | Tags each deployed job with the Git commit |
+| Repository variables and secret | Settings in GitHub | Give the runner the workspace host, expected user, catalog, prefix, and token |
+| Catalog `cl_ex_23` | A Unity Catalog catalog | Gives the `cd_lab` target a catalog that belongs to this lesson |
 
-```mermaid
-flowchart LR
- A[Developer] --> B[Pull request]
- B --> C[CI tests]
- C --> D[Review and merge]
- D --> E[Manual CLI deploy]
- E --> F[Databricks]
-```
+| Term | What it means |
+|---|---|
+| **Continuous Integration (CI)** | Automatically check each code change. The `verify` job in `.github/workflows/ci.yml` does this. |
+| **Continuous delivery** | Keep every tested change ready to release. A person may still approve the deployment. |
+| **Continuous Deployment (CD)** | Automatically deploy a change after its checks pass. `.github/workflows/cd.yml` does this today. |
+| **Runner** | The machine that runs a workflow job. Here it is `runs-on: ubuntu-latest`. |
+| **Workflow trigger** | The event that starts a workflow: `on: push` and `workflow_dispatch`. |
+| **Secret** | A sensitive value, such as a token. GitHub → **Settings** → **Secrets and variables** → **Actions**. |
+| **Variable** | An ordinary setting, such as the catalog name. Same page, **Variables** tab. |
+| **Deployment gate** | A check that must pass before deployment. In `cd.yml` it is `needs: verify` plus the `if` line. |
+| **Deployment concurrency** | A rule that stops two CD runs from deploying to the same target at once. It is the `concurrency` key. |
+| **Bundle validate** | Checks the bundle configuration. It runs no job. |
+| **Bundle deploy** | Uploads code and updates the job definitions in the workspace. |
+| **Bundle run** or **Run now** | Starts a Databricks job. Nothing in this lesson does that. |
 
-### After — approved changes are deployed automatically
+A GitHub workflow is not a Databricks job. GitHub Actions runs the deployment commands. Databricks runs the data tasks only when a job is started.
 
 ```mermaid
 flowchart LR
  A[Merge to main] --> B[GitHub runner: tests]
  B --> C{Passed?}
  C -- No --> D[Deployment skipped]
- C -- Yes --> E[Authenticate and validate]
+ C -- Yes --> E[Sign in and validate]
  E --> F[Deploy cd_lab]
- F --> G[Inspect deployed configuration]
+ F --> G[Check the deployed jobs]
 ```
 
-A GitHub workflow is not a Databricks job. GitHub Actions executes deployment commands. Databricks executes the data-processing tasks when its job is triggered.
+The EcomSphere schedule stays **PAUSED**. Today does not change the batch parameter, the watermarks, the Auto Loader checkpoints, the transformations, or the quality rules. No Spark job runs.
 
-| Action | Result |
-|---|---|
-| Git push | Changes are stored in GitHub. |
-| CI succeeds | Syntax and automated tests passed for that revision. |
-| Bundle validate | Bundle configuration is checked; no job is executed. |
-| Bundle deploy | Code and resource definitions are uploaded/updated. |
-| Bundle run / Run now | A Databricks job executes its tasks. |
+<details>
+<summary><b>If you took Session 22: what changed</b></summary>
 
-Today we stop at deployment. The EcomSphere schedule stays **PAUSED**. We do not change the fixture batch parameter, CDC watermarks, Auto Loader checkpoints, transformations or DQ rules.
+- Two files change: `databricks.yml` (edited) and `.github/workflows/cd.yml` (new).
+- `resources/jobs.yml`, the notebooks, the tests, and `.github/workflows/ci.yml` stay as they are.
+- You deploy with a GitHub workflow instead of your laptop.
+
+</details>
+
+## What you need
+
+| Item | Value in this lesson | Where you get it |
+|---|---|---|
+| Workspace | An isolated learning workspace. Free Edition is for non-commercial use. Use a licensed trial or paid workspace for commercial training. Free Edition has no account-level federation setup. | Your Databricks account |
+| Tools | Git Bash, Python, GitHub CLI (`gh`), Databricks CLI, and the CLI profile `FREE` for your workspace. If your profile has another name, use it wherever you see `FREE`. | Your laptop |
+| Repository | Your own private EcomSphere repository, or a private copy. You can change Actions settings and merge pull requests. Only trusted maintainers can edit workflows. | GitHub |
+| Actions | GitHub Actions is on and has runner quota. | Repository → **Actions** |
+| Code | Completed Session 22 on a clean `main`: 14 tests, four dynamic tasks, a paused schedule | Step 1, or the Appendix |
+| Credential | Live path: a short-lived Databricks token for your lab identity, allowed to deploy jobs and workspace files. Gate-only path: none. | Step 4 |
+| Data | No real business data and no production credentials | — |
+
+| Path | When you use it | What it proves |
+|---|---|---|
+| **Live path** | You have an authorized token | A real deployment to `cd_lab`, checked in Step 13 |
+| **Gate-only path** | You have no authorized token | A real GitHub run in which verify passes and deploy is skipped. It proves the gate. It is not a deployment. |
 
 ---
 
-## 3. Start here — verify the baseline
+## Before class
 
-### Step 1A — Workspace and tools
+### Step 1 — Confirm the starting code
 
-- Use an eligible, isolated learning workspace. Free Edition is limited to non-commercial use; for commercial training/business use, use an appropriately licensed trial or paid workspace. Account-level federation administration is not available in Free Edition.
-- Git Bash, Python, GitHub CLI (`gh`), Databricks CLI, and the existing `FREE` profile pointing to the correct learning workspace. If using a trial instead, configure the chosen local profile for that workspace and consistently substitute its name for `FREE`.
-- Use **your own private EcomSphere repository (or private copy)** with permission to manage Actions settings and merge PRs. Do not put individual learners' credentials into a shared instructor repository. Only trusted maintainers should have workflow-edit access.
-- Verify GitHub Actions is enabled and has runner quota. A workspace credential must be authorized to deploy jobs and workspace files. Do not use real business data or production credentials.
+**Who:** you.  
+**Starting state:** your checkout is at `/d/TG117/Projects/ecomsphere-databricks`. It should be on a clean `main` with completed Session 22: 14 tests, the four Session 21 tasks, and a paused schedule.  
+**Why:** today's change builds on the Session 21 and 22 code, so deploying without it would deploy the wrong job graph.
 
-### Step 1B — Confirm completed Session 22
+> [!WARNING]
+> If you have local changes or stashes, do not switch branches or discard them. Commit and merge the earlier sessions first. If the Session 21 and 22 code is missing, use the Appendix at the end.
 
-| Item | Expected starting state |
-|---|---|
-| Local repository | `/d/TG117/Projects/ecomsphere-databricks` |
-| Baseline | Completed Session 22, on clean `main` |
-| Tests | 14 passing |
-| Session 21 tasks | `select_datasets`, `validate_datasets`, `has_rejects`, `quarantine_report` |
-| Session 22 schedule | `0 0/30 * * * ?`, `Asia/Kolkata`, `PAUSED` |
-| Baseline ZIP | `Session_22_EcomSphere_Baseline.zip` |
-| Today's branch | `session23-continuous-deployment` |
+1. Open Git Bash and run the commands below. They only read your repository state.  
+   *You need to see unfinished work before you switch branches.*
 
 ```bash
 cd /d/TG117/Projects/ecomsphere-databricks
@@ -101,9 +131,8 @@ git stash list
 gh pr list --state open
 ```
 
-If there are local modifications, do not switch branches or discard them blindly. The preceding sessions must be committed and merged first. See **Appendix A** if the code is missing. A document upload is not an application update.
-
-From a clean working tree:
+2. Read the output. Local changes, stashes, or open pull requests mean unfinished work. Stop and sort them out first.
+3. From a clean working tree, update `main`, run the tests, and check the Session 21 tasks and the schedule:
 
 ```bash
 git switch main && git pull --ff-only origin main
@@ -114,7 +143,7 @@ grep -nE 'task_key: (select_datasets|validate_datasets|has_rejects|quarantine_re
 grep -A 3 '^      schedule:' resources/jobs.yml
 ```
 
-**Expected:** 14 tests, `OK`, all four named task definitions (some names also appear in dependencies), and:
+**Expected:** 14 tests and `OK`. Each of the four task names appears (some also appear in a dependency list). The schedule block reads:
 
 ```yaml
       schedule:
@@ -123,9 +152,22 @@ grep -A 3 '^      schedule:' resources/jobs.yml
         pause_status: PAUSED
 ```
 
-If only 10 tests pass or the schedule is absent, stop here and recover the prior changes. Never lower the expected test count to continue. The verified actual commit is today's baseline; no fixed post-Session 22 commit is assumed.
+4. If only 10 tests pass or the schedule is missing, stop and use the Appendix.  
+   *Never lower the expected test count to keep going.*
 
-### Step 1C — Save the baseline and create today's branch
+Your verified commit is today's baseline. No fixed commit is assumed.
+
+### Step 2 — Save the baseline and create today's branch
+
+**Who:** you.  
+**Starting state:** clean `main` with 14 passing tests.  
+**Why:** a backup branch and a ZIP let you return to a known state if today's change goes wrong.
+
+> [!NOTE]
+> If the branch `session23-continuous-deployment` already exists, inspect it first. Resume it only if it matches the steps you have already done. If `Session_22_EcomSphere_Baseline.zip` already exists, keep it.
+
+1. Run the commands below in Git Bash. They create a backup branch, save the Session 22 ZIP if it is missing, and create today's branch.  
+   *`git archive` stores tracked files from a verified commit and never credentials.*
 
 ```bash
 ZIP_DIR="/d/TG117/Projects/ecomsphere-baselines"
@@ -137,9 +179,15 @@ fi
 git switch -c session23-continuous-deployment
 ```
 
-If the branch already exists, inspect it first; resume it only if its state matches the steps already completed. Archive only tracked files from verified commits; never archive credentials. Keep the earlier correct ZIP if it already exists.
+**Expected:** you are on `session23-continuous-deployment`, and `Session_22_EcomSphere_Baseline.zip` exists in `/d/TG117/Projects/ecomsphere-baselines`.
 
-### Step 1D — Set the local environment variables
+### Step 3 — Set the local environment variables
+
+**Who:** you.  
+**Starting state:** you are on `session23-continuous-deployment`, and the CLI profile `FREE` points to your learning workspace.  
+**Why:** the same names are used by every later command, so a wrong catalog or profile shows up here first.
+
+1. Run the commands below in Git Bash. They set the profile, catalog, prefix, and target, print the bundle variables, and show who the CLI is signed in as.
 
 ```bash
 export DATABRICKS_CONFIG_PROFILE=FREE
@@ -153,127 +201,157 @@ databricks --version
 databricks current-user me -p FREE -o json
 ```
 
-**Expected:** `catalog=cl_ex_23,prefix=ecomsphere17_s23`, and the intended workspace identity. Note its `userName` value; do not share credentials. Confirm the workspace URL in the browser matches the configured profile. If necessary, sign in again using `databricks auth login --profile FREE --host <your-workspace-url>` (replace the placeholder before execution).
+**Expected:** `catalog=cl_ex_23,prefix=ecomsphere17_s23`, a CLI version, and your workspace identity.
 
-The target `cd_lab` will be added in Step 3. It separates this experiment from our existing `dev` deployment; both may use the same workspace. This is not yet the Dev-to-Test promotion architecture.
+2. Write down the `userName` value from the identity output. Do not share credentials.  
+   *Step 6 stores it as `CD_EXPECTED_USER`.*
+3. Check that the workspace URL in your browser matches the profile.
+4. If your sign-in has expired, run `databricks auth login --profile FREE --host <your-workspace-url>`. Replace the placeholder before you run it.
+
+<details>
+<summary><b>Why a second target</b></summary>
+
+You add the target `cd_lab` in Step 7. It keeps this experiment apart from your existing `dev` deployment, and both can use the same workspace. It is not yet the Dev-to-Test promotion design.
+
+</details>
+
+### Step 4 — Choose a sign-in path for the runner
+
+**Who:** you, with a workspace administrator if your policy needs one.  
+**Starting state:** you can sign in on your laptop. A GitHub runner has no Databricks login.  
+**Why:** a runner starts fresh, cannot open a browser, and needs its own authorized identity to deploy.
+
+> [!CAUTION]
+> Never paste a token into YAML, a notebook, a command argument, chat, or Git. Do not show the token screen while sharing your screen.
+
+> [!WARNING]
+> If the token page is missing or the token is rejected, stop. Do not bypass the restriction. Do not export a cached browser-login token. Free Edition does not promise token support.
+
+1. In Databricks, open the user menu (top right) → **Settings** → **Developer** → **Access tokens** → **Manage**.
+2. Select **Generate new token** if the page shows it and your policy allows it.
+3. Name the token `session23-cd-lab`.  
+   *The name tells you which token to revoke in Step 16.*
+4. Set a lifetime of one day, or the shortest your workspace allows.
+5. Select only the permissions that bundle deployment needs. If scoped tokens are required, ask your administrator for the workspace and jobs scopes.  
+   *Do not widen permissions to make the demo work. A dedicated sandbox identity is better than your own.*
+6. Copy the token into a password manager. You paste it into GitHub in Step 6.
+7. If you have no authorized token, leave `CD_ENABLED=false` in Step 6 and follow the gate-only path.  
+   *The gate-only path is still a real GitHub run. It is not a Databricks deployment, and live deployment stays pending.*
+
+<details>
+<summary><b>How the runner signs in</b></summary>
+
+| Your laptop | A GitHub-hosted runner |
+|---|---|
+| Has the `FREE` CLI profile | Starts in a fresh environment |
+| Can open a browser to sign in | Must sign in with no person present |
+| Has your local repository | Downloads the exact revision with checkout |
+
+A GitHub token (used to reach GitHub) is not a Databricks token.
+
+| Method | What signs in | Typical use |
+|---|---|---|
+| OAuth U2M | A person, in a browser | Your local CLI |
+| Personal access token (PAT) | A user or service principal | A short-lived lab credential, only if allowed |
+| OAuth M2M | A service principal's client ID and secret | Unattended automation |
+| Workload identity federation (OIDC) | GitHub's signed identity, exchanged for a short-lived Databricks token | The preferred team setup once an administrator configures it |
+
+A PAT is a legacy credential, not the long-term design. The permissions of the identity still apply, and a secret store does not make an overprivileged token safe. Today's runnable path uses a PAT for the same lab identity as your local CLI, so the check in Step 13 is simple. The other methods are in the closing note.
+
+</details>
 
 ---
 
-## 4. Connect GitHub to Databricks
+## Exercise
 
-### Concept — Why doesn't the local login work on GitHub?
+### Step 5 — Create the lesson catalog (live path)
 
-| Local machine | GitHub-hosted runner |
-|---|---|
-| Has the `FREE` CLI profile. | Starts in a fresh environment. |
-| Can open a browser for login. | Must authenticate without a person clicking Sign in. |
-| Has the local repository. | Downloads the specific revision using checkout. |
+**Who:** you.  
+**Starting state:** the catalog `cl_ex_23` should not exist yet.  
+**Why:** the `cd_lab` target needs a catalog that belongs to this lesson, so deployment never touches data owned by others.
 
-The workflow must receive its own authorized identity and configuration. A GitHub token (used to access GitHub) is not a Databricks token.
+> [!NOTE]
+> Gate-only path: skip this step and go to Step 6.
 
-### Authentication methods
+> [!WARNING]
+> If `cl_ex_23` already exists, inspect it first. Do not reset, delete, or reuse data that belongs to others.
 
-| Method | What authenticates | Typical use |
-|---|---|---|
-| OAuth U2M | Human user, interactive login | Local CLI |
-| PAT | User or service principal access token | Short-lived lab credential, only if allowed |
-| OAuth M2M | Service principal client ID and secret | Unattended automation |
-| Workload identity federation / OIDC | GitHub's signed identity exchanged for a short-lived Databricks token | Preferred enterprise CI/CD when configured |
-
-A PAT is a legacy credential, not the recommended long-term architecture. The deployment identity's permissions still apply. A secret store does not make an overprivileged token safe.
-
-### Step 2A — Choose a supported authentication path (readiness gate)
-
-**Databricks:** user menu (top right) → Settings → Developer → Access tokens → Manage.
-
-If the workspace exposes token generation and your policy allows it, choose **Generate new token**. Name it `session23-cd-lab`, select a short lifetime (one day if available) and the API permissions required for bundle deployment under the workspace policy. A dedicated sandbox identity is preferable. If scoped tokens are enforced, ask the administrator for appropriate workspace/jobs and related deployment scopes; do not broaden privileges just to make the demo work.
-
-- Generate and store the token securely. Do not show the token creation screen during screen sharing or record the token. Do not paste it into YAML, a notebook, a command argument, chat or Git.
-- Free Edition's published limitations do not guarantee PAT availability. If the UI is missing or the token is rejected, **do not try to bypass the restriction or export a cached U2M token**.
-- For a complete live CD lab, use an authorized trial/paid workspace with supported unattended credentials (and an administrator-provisioned service principal for an enterprise setup). The main runnable path below uses a PAT for the **same lab identity** as the local CLI so verification is straightforward. The M2M/OIDC alternatives are explained in Appendix B.
-- If no authorized credential is available today, leave `CD_ENABLED=false` and complete the GitHub gate demonstration. This is a real GitHub workflow run, **not** a successful Databricks deployment. Live deployment remains pending.
-
-### Step 2B — Create the dedicated catalog (live deployment path only)
-
-**Databricks:** Catalog → Create catalog (or use a SQL editor with a running authorized SQL warehouse). Create the lesson-owned catalog `cl_ex_23`. If using SQL, run:
+1. In Databricks, open **SQL Editor**, and pick a running SQL warehouse you are allowed to use.  
+   *You can also use **Catalog** → **Create catalog** and name it `cl_ex_23`. Then go to item 3.*
+2. In the SQL editor, run:
 
 ```sql
 CREATE CATALOG IF NOT EXISTS cl_ex_23;
 ```
 
-If that catalog exists, inspect it first. Do not reset, delete or reuse data belonging to others. Deployment does not populate the catalog. No business table creation or source generation is required today.
-
-**Git Bash:**
+3. In Git Bash, check that the catalog exists:
 
 ```bash
 databricks catalogs get cl_ex_23 -p FREE -o json
 ```
 
-**Expected:** catalog name `cl_ex_23`. If the call fails, resolve the workspace/permission issue before continuing on the live path.
+**Expected:** the catalog name `cl_ex_23`. If the call fails, fix the workspace or permission problem before you continue. Deployment creates no tables and loads no data.
 
-### Step 2C — Configure repository variables and a secret
+### Step 6 — Add the GitHub variables and secret
 
-**GitHub:** your own repository → Settings → Security → Secrets and variables → Actions.
+**Who:** you.  
+**Starting state:** your repository has no CD settings.  
+**Why:** the runner cannot see your laptop, so GitHub variables and one secret hand it the workspace host, the expected user, the catalog, the prefix, and the token.
 
-Open the **Variables** tab → New repository variable. Add these variables:
+> [!CAUTION]
+> The token goes in **Secrets**, never in **Variables**. Host and catalog are settings, not passwords. Follow your organization's rules if they are sensitive.
 
-| Name | Value |
-|---|---|
-| `CD_ENABLED` | `false` initially |
-| `DATABRICKS_HOST` | Exact workspace origin, starting with `https://` (no notebook path or query parameters) |
-| `CD_EXPECTED_USER` | `userName` from Step 1D, for the PAT identity |
-| `CD_CATALOG` | `cl_ex_23` |
-| `CD_PREFIX` | `ecomsphere17_s23` |
+1. In GitHub, open your repository → **Settings** → **Security** → **Secrets and variables** → **Actions**.
+2. Open the **Variables** tab.
+3. For each row below, select **New repository variable**, then enter the name and value:
 
-Open **Secrets** tab → New repository secret.
+   | Name | Value |
+   |---|---|
+   | `CD_ENABLED` | `false` |
+   | `DATABRICKS_HOST` | The workspace origin, starting with `https://`. No notebook path and no query parameters. |
+   | `CD_EXPECTED_USER` | The `userName` you wrote down in Step 3 |
+   | `CD_CATALOG` | `cl_ex_23` |
+   | `CD_PREFIX` | `ecomsphere17_s23` |
 
-| Name | Value |
-|---|---|
-| `DATABRICKS_TOKEN` | Paste the authorized short-lived Databricks PAT privately (live path only). |
-
-The actual token must never be placed in repository variables. The host and catalog are configuration, not passwords; follow your organization's classification policy if they are sensitive.
-
-**Optional listing — Git Bash:**
+4. Live path only: open the **Secrets** tab and select **New repository secret**.
+5. Name it `DATABRICKS_TOKEN` and paste the token privately.  
+   *The runner reads it only in the deploy step.*
+6. In Git Bash, list the names you added:
 
 ```bash
 gh variable list
 gh secret list
 ```
 
-**Expected:** five variable names, and (for the live path) the `DATABRICKS_TOKEN` secret name. The secret's value is not returned.
+**Expected:** five variable names. On the live path you also see the secret name `DATABRICKS_TOKEN`. GitHub never shows the secret value.
 
-**Concept:** `${{ vars.CD_CATALOG }}` reads a GitHub variable. `${{ secrets.DATABRICKS_TOKEN }}` reads a secret. Both are evaluated by GitHub, not by Databricks.
+<details>
+<summary><b>How the workflow reads these settings</b></summary>
 
----
+`${{ vars.CD_CATALOG }}` reads a GitHub variable. `${{ secrets.DATABRICKS_TOKEN }}` reads a secret. GitHub evaluates both before the command runs. Databricks never sees the names.
 
-## 5. Add an isolated deployment target
+</details>
 
-### Concept — What is a target?
+### Step 7 — Add the `cd_lab` target
 
-A target is a named bundle configuration. A different target can use a different workspace path even within the same workspace.
+**Who:** you.  
+**Starting state:** you are on `session23-continuous-deployment`. `databricks.yml` has the `dev` target and no `cd_lab` target.  
+**Why:** a second target gives the CD jobs their own workspace path and job prefix, so they never replace your `dev` jobs. The `release_sha` tag records which commit was deployed.
 
-**Open:** `databricks.yml` → `workspace.root_path`, `targets.dev`.
+> [!WARNING]
+> Run the script in item 4 once. It stops if `cd_lab` or `release_sha` already exists, so inspect the file instead of repeating it.
 
-| Existing target | New lab target |
-|---|---|
-| `dev` | `cd_lab` |
-| Existing developer jobs | Separate CD lab jobs |
-| Root path ends with `/dev` | Root path ends with `/cd_lab` |
-| Manual local deployment | GitHub runner deployment |
-
-Our existing root path includes the current authenticated user, bundle name and target. A different deployment identity can also change this path; do not assume two identities manage the same deployment. We use the same user PAT for the lab and keep the new target separate.
-
-We will add a `release_sha` bundle variable to record the deployed Git commit in the job tags. This gives us visible proof of which revision GitHub deployed.
-
-### Step 3A — Update `databricks.yml` safely
-
-The `dev` target remains unchanged. We add this variable under `variables` and a new target under `targets`:
+1. Open `databricks.yml` and find `workspace.root_path` and `targets.dev`.  
+   *The root path holds your user name, the bundle name, and the target. A new target gives a new path.*
+2. Read the new variable. It goes under `variables`:
 
 ```yaml
   release_sha:
     description: Git commit deployed by CI/CD
     default: local-check
 ```
+
+3. Read the new target. It goes under `targets`:
 
 ```yaml
   cd_lab:
@@ -288,7 +366,7 @@ The `dev` target remains unchanged. We add this variable under `variables` and a
           enabled: true
 ```
 
-**Git Bash — run once from the Session 23 branch:**
+4. In Git Bash, run the script. It adds both pieces to `databricks.yml` and stops if the file does not have the expected shape:
 
 ```bash
 python -X utf8 - <<'PY'
@@ -325,35 +403,43 @@ PY
 
 **Expected:** `Added release_sha and isolated cd_lab target`.
 
+5. In Git Bash, review the change and check the schedule:
+
 ```bash
 git diff -- databricks.yml
 grep -A 3 '^      schedule:' resources/jobs.yml
 ```
 
-The `dev` target is still the default, the `cd_lab` target adds a distinctive job prefix and release tag, and the pipeline schedule remains paused. Development mode normally disables the deployment lock; we explicitly enable it for this automated target. The new target does not modify data or create a second physical workspace.
+**Expected:** the diff shows only the new variable and the new target. `dev` is unchanged and still the default. The pipeline `schedule` still reads `pause_status: PAUSED`.
 
----
+<details>
+<summary><b>How the two targets differ</b></summary>
 
-## 6. Create the Continuous Deployment workflow
+| Existing target | New lab target |
+|---|---|
+| `dev` | `cd_lab` |
+| Your developer jobs | Separate CD lab jobs |
+| Root path ends with `/dev` | Root path ends with `/cd_lab` |
+| Deployed from your laptop | Deployed from a GitHub runner |
 
-### Concept — Workflow structure
+The root path includes the signed-in user, the bundle name, and the target. A different deployment identity can change that path, so two identities do not necessarily manage the same deployment. Today you use the same user token and a separate target.
 
-A workflow contains jobs. Each job runs on a runner and contains steps.
+Development mode normally turns the deployment lock off. The `lock` setting turns it on for this automated target. The new target changes no data and creates no second workspace.
 
-```mermaid
-flowchart LR
- A[push to main or manual dispatch] --> B[verify job]
- B --> C[deploy job: needs verify]
- C --> D[Databricks CLI]
-```
+</details>
 
-The CI workflow from Session 19 remains unchanged and still tests PRs. The CD workflow intentionally repeats the tests on the exact revision it will deploy, rather than relying on the result from an earlier PR or a different commit. This costs another small runner execution on `main`, but makes the dependency easy to see. Later we can refactor these shared checks into a reusable workflow.
+### Step 8 — Create the CD workflow
 
-### Step 4A — Create `.github/workflows/cd.yml`
+**Who:** you.  
+**Starting state:** `.github/workflows/ci.yml` compiles the code and runs the unit tests. There is no deployment workflow.  
+**Why:** the CD workflow tests the merged revision again, then deploys exactly that revision, so no untested code reaches the workspace.
 
-**Before:** `.github/workflows/ci.yml` runs compile and unittest checks. There is no deployment workflow.
+> [!WARNING]
+> The command below does not overwrite an existing `cd.yml`. If the file exists, it prints a message. Inspect that file instead.
 
-**Git Bash — create the new file (do not overwrite an existing workflow):**
+1. In Git Bash, from the repository root, run the command. It creates `.github/workflows/cd.yml` with two jobs:
+   - `verify` checks out the code, compiles it, runs the 14 tests, and can fail on purpose.
+   - `deploy` waits for `verify`, installs the Databricks CLI, signs in, validates the bundle, deploys it, and prints a summary.
 
 ```bash
 if [ -e .github/workflows/cd.yml ]; then
@@ -447,37 +533,64 @@ YAML
 fi
 ```
 
-**Expected:** new `.github/workflows/cd.yml`. The only credential-consuming step is the deployment step; verification jobs have no Databricks credential in their environment. The runner intentionally does not use `-p FREE` because it authenticates through its own environment variables, not a local profile. Never enable shell tracing (`set -x`) in that step.
+**Expected:** a new file `.github/workflows/cd.yml`.
 
-The action tag pins the CLI release used for this lesson. Production teams should review and pin trusted actions to full commit SHAs and manage dependency updates. GitHub masks known secrets in logs, but masking is not a guarantee against every form of accidental disclosure.
+2. Open the file in your editor and confirm both jobs are there.
 
-### Step 4B — Read the key lines before deploying
+<details>
+<summary><b>Design choices in the workflow</b></summary>
 
-Open `.github/workflows/cd.yml` and locate these keys:
+- **Tests run again.** CI checks a proposed change before the merge. CD checks the merged revision right before it deploys. The extra runner minute makes the dependency easy to see. A reusable workflow can remove the duplication later.
+- **One step holds the credential.** Only the deploy step reads the token. The verify job has no Databricks credential in its environment.
+- **No `-p FREE` on the runner.** The runner signs in through environment variables, not a local profile. Never turn on shell tracing (`set -x`) in that step.
+- **Pinned action tag.** `databricks/setup-cli@v1.31.0` fixes the CLI release for this lesson. Teams should pin trusted actions to full commit SHAs and manage updates.
+- **Masking has limits.** GitHub hides known secrets in logs, but that does not stop every accidental leak.
 
-| Code | Meaning |
-|---|---|
-| `push: branches: [main]` | A merge or other push to main starts CD. |
-| `workflow_dispatch` | A user can start the workflow manually once it is on the default branch. |
-| `runs-on: ubuntu-latest` | A fresh GitHub-hosted Linux runner executes each job. |
-| `actions/checkout@v6` | Downloads the source revision for this run. Both jobs get the same revision. |
-| `permissions: contents: read` | GitHub workflow token can read the repository; no write permission is requested. This does not grant Databricks permissions. |
-| `needs: verify` | Deploy waits for verification. |
-| `if: success() ...` | Deploy only when checks succeed, the ref is main and CD is enabled. |
-| `env` | Passes the authorized workspace identity and configuration to the CLI. |
-| `$GITHUB_SHA` | The commit associated with this workflow run. |
-| `bundle validate` → `bundle deploy` | Validation must succeed before deployment starts. |
-| `concurrency` | Limits overlapping workflows using the same group; not the Databricks job's run limit. |
+</details>
 
-GitHub concurrency is not a guaranteed FIFO queue. With the default pending behavior, a newer pending run can replace an older pending run; `cancel-in-progress: false` avoids cancelling the currently executing workflow. Do not simultaneously deploy `cd_lab` from your local machine. GitHub concurrency does not coordinate with manual deployments or different repositories.
+### Step 9 — Read the key lines
 
-**Important:** `CD_ENABLED` is an operational switch, not a security boundary. A trusted writer who can change workflows can potentially access repository secrets. Protect `main`, require review and required checks where the repository plan supports them, and restrict trusted contributors. Do not expose deployment credentials to fork/PR code.
+**Who:** you.  
+**Starting state:** `.github/workflows/cd.yml` exists and has not been run.  
+**Why:** the deployment gate and the credential rules sit in a handful of lines, so you should know where they are before GitHub runs them.
 
----
+> [!IMPORTANT]
+> `CD_ENABLED` is an operational switch, not a security boundary. A trusted writer who can change workflows can reach repository secrets. Protect `main`, require review and required checks where your repository plan supports them, and limit who can write. Never give deployment credentials to code from forks or pull requests.
 
-## 7. Validate the change and open a pull request
+1. Open `.github/workflows/cd.yml`.
+2. Find each key below and read the line:
 
-### Step 5A — Local verification
+   | Code | What it does |
+   |---|---|
+   | `push: branches: [main]` | A merge or other push to `main` starts CD. |
+   | `workflow_dispatch` | You can start the workflow by hand once it is on the default branch. |
+   | `runs-on: ubuntu-latest` | A fresh GitHub-hosted Linux runner runs each job. |
+   | `actions/checkout@v6` | Downloads the source revision for this run. Both jobs get the same revision. |
+   | `permissions: contents: read` | The workflow's GitHub token can read the repository and nothing more. It grants no Databricks permission. |
+   | `needs: verify` | Deploy waits for verify. |
+   | `if: success() ...` | Deploy runs only when checks pass, the ref is `main`, and CD is on. |
+   | `env` | Passes the workspace host, identity, and settings to the CLI. |
+   | `$GITHUB_SHA` | The commit this run belongs to. |
+   | `bundle validate` then `bundle deploy` | Validation must succeed before deployment starts. |
+   | `concurrency` | Limits overlapping workflows in the same group. It is not the Databricks job's run limit. |
+
+<details>
+<summary><b>What concurrency does and does not do</b></summary>
+
+GitHub concurrency is not a guaranteed first-in, first-out queue. With the default behavior, a newer pending run can replace an older pending run. `cancel-in-progress: false` stops GitHub from cancelling the run that is already deploying. GitHub concurrency does not coordinate with a deployment from your laptop or from another repository, so do not deploy `cd_lab` from your laptop while CD is on.
+
+</details>
+
+### Step 10 — Verify locally
+
+**Who:** you.  
+**Starting state:** `databricks.yml` is edited and `.github/workflows/cd.yml` is new. Both are uncommitted.  
+**Why:** you catch mistakes on your laptop before GitHub runs the workflow with a credential.
+
+> [!WARNING]
+> Validate only. Do not deploy from your laptop, and never use `--force` or `--force-lock` to get past a problem.
+
+1. In Git Bash, run the local checks:
 
 ```bash
 git status --short
@@ -487,9 +600,10 @@ python -X utf8 -m compileall -q notebooks tests
 python -X utf8 -m unittest discover -s tests -v
 ```
 
-**Expected:** two intended files changed/created, 14 tests pass. No change to `resources/jobs.yml`, existing CI, notebooks or tests. Open the new workflow and inspect it before staging.
+**Expected:** two intended files changed or created, and 14 tests pass. `resources/jobs.yml`, the existing CI workflow, the notebooks, and the tests are unchanged.
 
-On the live path, validate the new bundle against the local authenticated workspace, **but do not deploy locally**:
+2. Open `.github/workflows/cd.yml` and read it before you stage it.
+3. Live path only: in Git Bash, validate the new bundle against your workspace:
 
 ```bash
 export DATABRICKS_CONFIG_PROFILE=FREE
@@ -499,9 +613,17 @@ export BUNDLE_VARS="catalog=$CATALOG,prefix=$PREFIX"
 databricks bundle validate -t cd_lab -p FREE --var="$BUNDLE_VARS,release_sha=local-check"
 ```
 
-**Expected:** `cd_lab` target, correct workspace, a path ending in `/cd_lab`, successful validation. Resolve errors/warnings that affect deployment before proceeding. Do not use `--force` or `--force-lock` to bypass a problem. If using the no-credential workflow-only path and no local workspace is available, record local bundle validation as pending.
+**Expected:** target `cd_lab`, your workspace, a path ending in `/cd_lab`, and a successful validation. Fix any error or warning that affects deployment before you go on.
 
-### Step 5B — Push the feature branch and review the PR
+4. Gate-only path with no workspace login: skip item 3. The GitHub run later proves the gate, not the bundle.
+
+### Step 11 — Push the branch and open the pull request
+
+**Who:** you.  
+**Starting state:** two files are changed locally, and local checks pass.  
+**Why:** the pull request lets CI and a reviewer check the change before it reaches `main`, where CD starts.
+
+1. In Git Bash, stage the two files, check them, commit, and push the branch:
 
 ```bash
 git add databricks.yml .github/workflows/cd.yml
@@ -511,6 +633,9 @@ git commit -m "Session 23: Automate isolated Databricks deployment"
 git push -u origin session23-continuous-deployment
 ```
 
+2. In Git Bash, create the pull request and open it in the browser:  
+   *If the pull request already exists, open it instead of creating a duplicate.*
+
 ```bash
 gh pr create --base main --head session23-continuous-deployment \
   --title "Session 23: Continuous deployment" \
@@ -518,49 +643,68 @@ gh pr create --base main --head session23-continuous-deployment \
 gh pr view --web
 ```
 
-If the PR already exists, open it rather than creating a duplicate. GitHub → PR → Files changed: review the two files. Checks: wait for the existing **EcomSphere CI** workflow to pass. The new CD workflow does not deploy from a pull request. Required-check enforcement depends on repository settings/plan; a green check alone is not a branch protection rule.
+3. In GitHub, open the pull request → **Files changed**, and review the two files.
+4. Open the **Checks** tab and wait for **EcomSphere CI** to pass.
 
----
+**Expected:** **EcomSphere CI** is green. The new CD workflow does not deploy from a pull request.
 
-## 8. Observe automatic deployment and prove the revision
+<details>
+<summary><b>What a green check does and does not mean</b></summary>
 
-### Step 6A — Enable the live deployment only when ready
+A green check is not a branch protection rule. Whether checks are required before a merge depends on your repository settings and plan.
 
-Before merging, confirm the catalog exists, the intended identity is authorized, the secret is set, the local bundle validated, and there are no active/queued runs of the CD lab jobs. If repeating the exercise, confirm all existing CD lab schedules remain paused. Do not activate any schedule today.
+</details>
 
-**GitHub:** Settings → Secrets and variables → Actions → Variables → edit `CD_ENABLED` to `true` **only on the live path**. On the workflow-only path leave it `false`.
+### Step 12 — Merge and watch the workflow
 
-Review and merge the PR through the permitted GitHub method. A push to `main` starts the new CD workflow automatically, without the developer issuing `bundle deploy`.
+**Who:** you.  
+**Starting state:** the pull request is open and CI is green. `CD_ENABLED` is `false`.  
+**Why:** the merge is the trigger. The workflow tests and deploys without you running `bundle deploy`.
 
-### Step 6B — Inspect GitHub Actions
+> [!IMPORTANT]
+> Live path: before you merge, check that the catalog exists, the token is authorized, the secret is set, and the local bundle validation passed. Check that no CD lab job has an active or queued run. If you repeat the lesson, check that every CD lab schedule is still paused. Do not turn on any schedule.
 
-**GitHub:** Actions → EcomSphere CD → select the run for the merge commit. Expand each job and step.
+1. Live path only: in GitHub, open **Settings** → **Secrets and variables** → **Actions** → **Variables**, and edit `CD_ENABLED` to `true`.  
+   *On the gate-only path, leave it `false`.*
+2. Review the pull request and merge it by the method your repository allows.
+3. In GitHub, open **Actions** → **EcomSphere CD**, and select the run for the merge commit.
+4. Expand each job and step, and compare with the table:
 
-| Step | Live-path expected result |
-|---|---|
-| Verify release | Green; 14 tests pass |
-| Demonstrate failed release gate | Skipped (normal push) |
-| Install Databricks CLI | Version 1.31.0 |
-| Authenticate | `Databricks identity verified` |
-| Validate | Successful bundle validation |
-| Deploy | Successful deployment |
-| Summary | Links to the two deployed jobs |
+   | Step | Live-path result |
+   |---|---|
+   | Verify release | Green. 14 tests pass |
+   | Demonstrate failed release gate | Skipped on a normal push |
+   | Install Databricks CLI | Version 1.31.0 |
+   | Authenticate | `Databricks identity verified` |
+   | Validate | Bundle validation succeeds |
+   | Deploy | Deployment succeeds |
+   | Summary | Links to the two deployed jobs |
 
-Also expect the existing EcomSphere CI workflow on the main push; it is independent. CD does not depend on that separate workflow's status; its own verification job is the gate.
-
-**Workflow-only path:** Verify release succeeds, Deploy to Databricks CD lab is skipped because `CD_ENABLED=false`. Record this as a workflow/gate proof only. An overall green workflow with a skipped deploy job is not evidence of a deployed application.
-
-**Optional CLI inspection:**
+5. Optional: in Git Bash, list recent runs:
 
 ```bash
 gh run list --workflow cd.yml --branch main --limit 5
 ```
 
-Do not paste logs containing credentials. Wait for the selected run to finish before starting the negative demonstration. If authentication or validation fails, do not claim deployment success; see Section 11.
+**Expected (gate-only path):** Verify release succeeds. Deploy to Databricks CD lab is skipped because `CD_ENABLED` is `false`. A green run with a skipped deploy is not a deployed application.
 
-### Step 6C — Mandatory deployed configuration verification (live path)
+<details>
+<summary><b>What else runs on the push</b></summary>
 
-First synchronize the local branch with the exact merged source. Confirm the selected CD run refers to the same revision; if a newer push occurred, use the SHA from the successful run and don't mistake a newer commit for the deployed version.
+The existing **EcomSphere CI** workflow also runs on the push to `main`. It is independent. CD does not wait for it, because the `verify` job inside `cd.yml` is the gate. Do not paste logs that contain credentials. Wait for this run to finish before Step 14. If sign-in or validation fails, do not claim a deployment, and use the Troubleshooting table.
+
+</details>
+
+### Step 13 — Check what was deployed (live path)
+
+**Who:** you.  
+**Starting state:** the CD run for the merge commit finished green, and its deploy step succeeded.  
+**Why:** `bundle validate` only checks local files. `bundle summary` names the deployed resources, and `jobs get` shows what the workspace actually holds.
+
+> [!NOTE]
+> If someone pushed a later commit, use the full SHA from the successful CD run. A newer commit is not the deployed version.
+
+1. In Git Bash, update `main`, set the variables, print the commit SHA, and show the deployed bundle:
 
 ```bash
 git switch main && git pull --ff-only origin main
@@ -573,9 +717,12 @@ echo "$RELEASE_SHA"
 databricks bundle summary -t cd_lab -p FREE --var="$BUNDLE_VARS,release_sha=$RELEASE_SHA"
 ```
 
-**Expected:** both CD lab jobs, not the existing `dev` jobs. If a later unrelated commit was pushed, replace `RELEASE_SHA` with the actual full SHA from the completed CD run before comparing tags.
+**Expected:** both CD lab jobs, not your `dev` jobs.
 
-**Databricks:** Jobs & Pipelines → search for `[s23-cd` → open the pipeline job. Use the link in the bundle summary if multiple jobs have similar names. Record both pipeline and reset job IDs from their URLs/summary. The pipeline must show a paused 30-minute schedule. Open the job settings and inspect tags, or use the commands below.
+2. In Databricks, open **Jobs & Pipelines** and search for `[s23-cd`.  
+   *Use the link in the bundle summary if several jobs have similar names.*
+3. Open the pipeline job and write down its job ID and the reset job's ID. Both IDs are in the page URL or in the bundle summary.
+4. In Git Bash, enter the two IDs when asked, and print both jobs:
 
 ```bash
 read -r -p "CD lab pipeline job ID: " PIPELINE_JOB_ID
@@ -584,78 +731,107 @@ databricks jobs get "$PIPELINE_JOB_ID" -p FREE -o json
 databricks jobs get "$RESET_JOB_ID" -p FREE -o json
 ```
 
-Compare actual deployed fields:
+5. Compare the output with the table:
 
-| Field | Expected value |
-|---|---|
-| Pipeline job name | Starts with `[s23-cd ` |
-| `tags.release_sha` | Exact full SHA from the successful CD run |
-| `schedule.quartz_cron_expression` | `0 0/30 * * * ?` |
-| `schedule.timezone_id` | `Asia/Kolkata` |
-| `schedule.pause_status` | `PAUSED` |
-| `max_concurrent_runs` | 1 |
-| `queue.enabled` | true |
-| Notebook task `base_parameters.catalog` | `cl_ex_23` |
-| Notebook task `base_parameters.prefix` | `ecomsphere17_s23` |
-| Task graph | Four dynamic tasks from Session 21 still present |
-| Reset job | No automatic schedule; release SHA tag present |
+   | Field | Expected value |
+   |---|---|
+   | Pipeline job name | Starts with `[s23-cd ` |
+   | `tags.release_sha` | The full SHA from the successful CD run |
+   | `schedule.quartz_cron_expression` | `0 0/30 * * * ?` |
+   | `schedule.timezone_id` | `Asia/Kolkata` |
+   | `schedule.pause_status` | `PAUSED` |
+   | `max_concurrent_runs` | 1 |
+   | `queue.enabled` | true |
+   | Notebook task `base_parameters.catalog` | `cl_ex_23` |
+   | Notebook task `base_parameters.prefix` | `ecomsphere17_s23` |
+   | Task graph | The four Session 21 tasks are present |
+   | Reset job | No schedule, and the release SHA tag is present |
 
-**Why inspect actual deployed settings?** `bundle validate` only checks local configuration. `bundle summary` identifies deployed resources. `jobs get` proves what the workspace actually holds. The release SHA tag ties the deployed configuration to the GitHub release; it is a traceability marker, not a cryptographic attestation.
+6. Do not select **Run now**.  
+   *Deployment does not process data, and the 14 tests are local tests, not Spark tests.*
 
-Do not click Run now. There is no need to process the fixture batches, and deployment success does not imply data-processing success. The existing 14 tests are local tests, not Spark integration tests.
+<details>
+<summary><b>What the release SHA proves</b></summary>
 
----
+The SHA tag ties the deployed job settings to the GitHub release. It is a traceability marker, not a cryptographic proof. It does not say that every table came from that release. Tables change only when a job runs.
 
-## 9. Demonstrate that failure blocks deployment
+</details>
 
-### Concept — A failed dependency stops the downstream job
+### Step 14 — Block a deployment on purpose
 
-A real unit-test failure produces a nonzero exit status. GitHub marks verification as failed, and the deploy job with `needs: verify` and `success()` is skipped.
+**Who:** you.  
+**Starting state:** `cd.yml` is on `main` and the first CD run has finished.  
+**Why:** you see a failed check stop the deploy job. A real test failure behaves the same way, and you do not have to merge broken code.
 
-We can reproduce that orchestration behavior without merging defective application code. The optional `demo_block_deploy` input deliberately fails the final verification step **after** the normal 14 tests. This is a synthetic failed release gate, not a failing business test. We already demonstrated actual regression-test failure in the CI session.
+> [!NOTE]
+> The `demo_block_deploy` input fails the last verify step after the normal 14 tests pass. It is a made-up failure, not a business test.
 
-### Step 7A — Run the negative scenario
-
-**GitHub:** Actions → EcomSphere CD → Run workflow → select branch `main` → enable `demo_block_deploy` → Run workflow.
-
-Or use Git Bash (the workflow must already exist on the default branch):
+1. In GitHub, open **Actions** → **EcomSphere CD** → **Run workflow**.
+2. Select branch `main` and turn on `demo_block_deploy`.
+3. Select **Run workflow**.  
+   *Or run this in Git Bash. The workflow must already be on the default branch.*
 
 ```bash
 gh workflow run cd.yml --ref main -f demo_block_deploy=true
 gh run list --workflow cd.yml --branch main --limit 5
 ```
 
-**Expected:** normal tests pass, `Demonstrate failed release gate` exits with code 1, Verify release is red, Deploy to Databricks CD lab is skipped, and the whole run fails. No Databricks authentication/deployment step is executed in this run.
+**Expected:** the normal tests pass. `Demonstrate failed release gate` exits with code 1. **Verify release** is red. **Deploy to Databricks CD lab** is skipped. The whole run fails. No sign-in or deploy step runs.
 
-On the live path, verify the existing job ID and SHA tag from Step 6C are unchanged. No `bundle deploy` is needed to recover.
+4. Live path only: in Databricks, open the CD lab pipeline job and its tags.
 
-### Step 7B — Retry with a successful gate
+**Expected:** `release_sha` still holds the SHA of the merge commit you deployed. You do not need `bundle deploy` to recover.
 
-After the negative run completes, start a **new** manual workflow with the input unchecked (or use the command below). Rerunning the failed workflow with the same input would intentionally fail again.
+### Step 15 — Run the gate again with a pass
+
+**Who:** you.  
+**Starting state:** the blocked run from Step 14 has finished and is red.  
+**Why:** you see the same workflow pass when the gate is open, and you see that it updates the same two jobs.
+
+> [!NOTE]
+> This step repeats the successful path. Skip it if time is short. Never run two demonstrations at the same time.
+
+1. Start a new manual run with `demo_block_deploy` off. In GitHub, use **Run workflow** with the box cleared, or run this in Git Bash:  
+   *Rerunning the failed run would fail again, because it has the same input.*
 
 ```bash
 gh workflow run cd.yml --ref main -f demo_block_deploy=false
 ```
 
-**Expected:** 14 tests pass and the demo failure step is skipped. If `CD_ENABLED=true`, deploy runs again; if false, deployment is skipped by design. Repeat Step 6C after a live deployment. The same target and identity should update the same two job resources, not create duplicates. If the SHA is unchanged, no new application revision is introduced.
+**Expected:** 14 tests pass and the demo step is skipped. If `CD_ENABLED` is `true`, deploy runs again. If it is `false`, deploy is skipped by design.
 
-If time is short, the first successful push run plus the failed manual gate provide the two key proofs; the manual retry is optional because it repeats the successful path. Do not run two demos concurrently.
+2. Live path only: in Databricks, open **Jobs & Pipelines** and search for `[s23-cd`.
 
----
+**Expected:** one pipeline job and one reset job, not duplicates. The `release_sha` tag is unchanged when the commit has not changed.
 
-## 10. Close the lab safely and save the checkpoint
+### Step 16 — Switch CD off and clean up
 
-### Step 8A — Stop future automatic deployments until the next exercise
+**Who:** you.  
+**Starting state:** the workflow demonstrations have finished.  
+**Why:** the next exercise should start with no automatic deployment and no credential left behind.
 
-**GitHub:** Settings → Secrets and variables → Actions → Variables → set `CD_ENABLED=false`. This disables future deployment decisions but does not cancel a deployment step already running. Wait for the current workflow to finish; cancel only an unwanted queued/running lab workflow if needed and inspect the resulting state.
+> [!CAUTION]
+> If a token was ever exposed, revoke it at once, find out how it leaked, and replace it.
 
-**Databricks:** verify both CD lab jobs have no active automatic triggers (pipeline schedule PAUSED; reset has no schedule). Do not delete previous session jobs or catalogs. Deployment has not intentionally run any business tasks.
+1. In GitHub, open **Settings** → **Secrets and variables** → **Actions** → **Variables**, and set `CD_ENABLED` to `false`.  
+   *This stops future deployments. It does not cancel a deploy step that is already running, so wait for the current run to finish.*
+2. Cancel a queued or running lab workflow only if you do not want it. Then check the state it left.
+3. In Databricks, open **Jobs & Pipelines**, search for `[s23-cd`, and check both jobs. The pipeline schedule must read **PAUSED**, and the reset job has no schedule.  
+   *Do not delete jobs or catalogs from earlier sessions.*
+4. Live path only: in Databricks, open **Settings** → **Developer** → **Access tokens** → **Manage**, and revoke `session23-cd-lab`.
+5. Live path only: in GitHub, open the **Secrets** tab and delete `DATABRICKS_TOKEN`.  
+   *The next session sets up the deployment identity again. Keep the variables and the workflow.*
 
-Revoke the short-lived lab PAT under Databricks Settings → Developer → Access tokens → Manage, and delete `DATABRICKS_TOKEN` from GitHub repository secrets after the live demonstration. If a token was exposed, revoke immediately, investigate and replace it. The next session will explicitly configure the authorized deployment identity again. Keep non-sensitive variables and workflow code.
+### Step 17 — Save the baseline ZIP
 
-### Step 8B — Save the completed baseline ZIP
+**Who:** you.  
+**Starting state:** the pull request is merged and CD is off.  
+**Why:** the ZIP is the starting point for the next session. It must come from a verified, merged commit.
 
-From clean, synchronized `main`:
+> [!WARNING]
+> If the pull request is not merged, do not archive the branch as the final baseline.
+
+1. In Git Bash, update `main` and check that it is clean and passes the tests:
 
 ```bash
 git switch main && git pull --ff-only origin main
@@ -664,7 +840,9 @@ git log -1 --oneline
 python -X utf8 -m unittest discover -s tests -v
 ```
 
-If the working tree is clean, both files are merged and all 14 tests pass, archive the code baseline:
+**Expected:** a clean tree, both files merged, and 14 tests pass.
+
+2. Archive the commit and note its ID:
 
 ```bash
 ZIP_DIR="/d/TG117/Projects/ecomsphere-baselines"
@@ -674,100 +852,168 @@ ls -lh "$ZIP_DIR/Session_23_EcomSphere_Baseline.zip"
 git log -1 --oneline
 ```
 
-Record the commit ID with the ZIP. It includes tracked code and configuration only, not Git history, GitHub secrets/variables, workspace data or deployed job state. Confirm no credentials are tracked. If the live deployment could not be performed, label this as a verified code/workflow checkpoint with live deployment pending; do not claim a completed live release. If the PR isn't merged, do not archive the branch as the final baseline.
+3. Write down the commit ID next to the ZIP.  
+   *The ZIP holds tracked code and configuration only. It has no Git history, no GitHub secrets or variables, no workspace data, and no deployed job state.*
+4. Check that no credentials are tracked.
+5. If you did not do the live deployment, label the ZIP "code and workflow checkpoint, live deployment pending".  
+   *Do not call it a completed live release.*
 
 ---
 
-## 11. Common issues and questions
+## Troubleshooting
 
-### Troubleshooting — restart from the failed step
+Restart from the step that failed.
 
 | Symptom | What to check |
 |---|---|
-| Only 10 tests on main | Recover the Session 21 and 22 baseline using Appendix A. |
-| Run workflow button absent | Workflow must exist on the default branch with `workflow_dispatch`; check Actions permissions. |
-| Deploy skipped after green tests | Check `CD_ENABLED`, branch and `needs` status. |
-| 401 / 403 | Confirm host, token validity and authorized identity/scopes; do not bypass workspace policy. |
-| PAT creation unavailable | Use the workflow-only path or approved trial/paid workspace authentication. |
-| CLI installation failure | Check the pinned action tag and repository Actions policies. |
-| Identity check fails | The token is not for the expected user. Correct the intended identity/host rather than removing the check. |
-| Bundle shows old catalog or tags | Check target and deploy identity; use the actual job ID and successful run SHA. |
-| Deploy fails after partial updates | Inspect bundle/job state. A failed deploy is not automatically rolled back. Resolve the error and rerun the same approved revision if still current. |
-| Wrong job / duplicate names | Confirm root path, target, workspace and deployment identity; do not destroy an unknown deployment. |
-| Job runs unexpectedly | Pause the correct schedule, inspect active runs and cancel only unwanted lab runs. |
+| Only 10 tests on `main` | Recover the Session 21 and 22 code with the Appendix. |
+| **Run workflow** button is missing | The workflow must be on the default branch and have `workflow_dispatch`. Check the Actions permissions. |
+| Deploy is skipped after green tests | Check `CD_ENABLED`, the branch, and the `needs` status. |
+| 401 or 403 | Check the host, the token, and the identity and scopes. Do not bypass workspace policy. |
+| Token creation is unavailable | Use the gate-only path, or a trial or paid workspace with a supported unattended sign-in. |
+| CLI installation fails | Check the pinned action tag and the repository's Actions policies. |
+| Identity check fails | The token belongs to a different user. Correct the host or the identity. Do not remove the check. |
+| The bundle shows an old catalog or tags | Check the target and the deploying identity. Use the actual job ID and the SHA of the successful run. |
+| Deploy fails after partial updates | Inspect the bundle and job state. A failed deploy is not rolled back. Fix the error and rerun the same revision if it is still current. |
+| Wrong job or duplicate names | Check the root path, target, workspace, and identity. Do not delete a deployment you do not recognize. |
+| A job runs unexpectedly | Pause the right schedule, look for active runs, and cancel only unwanted lab runs. |
 
-### FAQ — what students may ask
+## Check your understanding
 
-**1. Is this continuous delivery or deployment?**  
-When enabled, reviewed main changes automatically deploy to the CD lab. That is continuous deployment to this target. A process that keeps releases ready and requires a separate deployment approval is continuous delivery. A PR approval is not the same as a deployment approval.
-
-**2. Why do we still have CI if CD runs tests?**  
-CI validates proposed changes before merge. CD verifies the integrated revision immediately before deployment. Repeating inexpensive checks is intentional in this lab; reusable workflows can reduce duplication later.
-
-**3. Why not trigger deployment directly from a PR?**  
-A PR may contain unreviewed code. We deploy from trusted, reviewed `main`. This keeps credentials away from the PR verification path. Repository write permissions and rules still matter.
-
-**4. Does GitHub automatically use my Databricks login?**  
-No. A hosted runner is a separate machine. It needs its own authorized unattended credentials. Local `FREE` is a profile name, not a portable identity.
-
-**5. Why use PAT in this demonstration if OAuth is better?**  
-Only as an authorized short-lived teaching option in a sandbox. For enterprise use, prefer a dedicated service principal with workload identity federation or M2M OAuth. Never use personal production credentials.
-
-**6. Is a GitHub secret a Databricks permission?**  
-No. GitHub stores a credential. Databricks still authenticates the caller and checks its workspace/object permissions. A secret name is not a role.
-
-**7. What if tests pass but bundle validation fails?**  
-The deployment step stops before `bundle deploy` because the shell fails on a nonzero exit. The verify job can still be green while the deploy job fails.
-
-**8. Does a successful bundle deployment run the pipeline?**  
-No. Deployment changes definitions and code. Execution happens via Run now, a run command or a trigger. Our schedule remains paused.
-
-**9. Does the release SHA mean every table is from that release?**  
-No. It records the deployed job configuration's code revision. Actual data outputs require a run and validation; they may come from earlier runs.
-
-**10. Why have a new target if we already have `dev`?**  
-To avoid replacing the prior lab jobs. The target name is part of the bundle state path. It is a separate deployment, not a separate security boundary or physical workspace.
-
-**11. Does GitHub concurrency replace `max_concurrent_runs: 1`?**  
-No. GitHub concurrency controls deployment workflows. Databricks job concurrency controls data-processing runs. A bundle deployment lock adds a separate safeguard against concurrent deployment operations.
-
-**12. Will every commit necessarily deploy in order?**  
-No. The default GitHub concurrency pending behavior can replace older queued runs. A deployment of the latest approved revision is our lab goal; a release process that requires every revision needs a different queue/promotion design.
-
-**13. Can I change the deployed job directly in the workspace?**  
-You can if authorized, but that causes drift from the source-controlled bundle and may be overwritten by a later deploy. Update the YAML through the reviewed workflow instead.
-
-**14. What if the deployment is defective?**  
-Disable automatic deployments, investigate the deployed state and use a known-good release through a controlled rollback process. Code rollback does not automatically revert Delta data or watermarks. Detailed rollback is a later exercise.
-
-### Three active-recall questions
-
-1. A PR passes CI. It is merged, but the CD verification job fails. Which revision was tested, and what happens to deployment?
-2. The release SHA is correct, but Gold tables still contain yesterday's data. Is deployment broken? Explain.
-3. Two changes reach `main` quickly while the first deployment is running. Which two controls in the workflow/bundle prevent overlapping deployment, and why is Databricks job concurrency different?
+1. A pull request passes CI and is merged, but the CD verification job fails. Which revision was tested, and what happens to deployment?
+2. The release SHA is correct, but the Gold tables still hold yesterday's data. Is the deployment broken? Explain.
+3. Two changes reach `main` quickly while the first deployment is running. Which two controls stop the deployments from overlapping, and why is Databricks job concurrency different?
 
 <details>
-<summary>Check your answers after attempting</summary>
+<summary><b>Check your answers after you try</b></summary>
 
-1. CD tests the merged revision associated with its run. The `needs` dependency plus success condition blocks deployment if it fails.
-2. Not necessarily. Deployment changes code and job settings; it does not run the paused pipeline or refresh business data.
-3. GitHub's `concurrency` group and the bundle deployment lock protect deployment operations. `max_concurrent_runs` limits the executions of a Databricks job, not release workflows.
+1. CD tests the merged revision that its own run belongs to. The `needs` dependency and the success condition block the deployment.
+2. Not necessarily. Deployment changes code and job settings. It does not run the paused pipeline or refresh business data.
+3. The GitHub `concurrency` group and the bundle deployment lock protect deployments. `max_concurrent_runs` limits the runs of a Databricks job, not the release workflows.
+
+</details>
+
+## FAQ
+
+<details>
+<summary><b>Is this continuous delivery or continuous deployment?</b></summary>
+
+When it is on, a reviewed change on `main` deploys to the CD lab automatically. That is continuous deployment to this target. A process that keeps releases ready and needs a separate deployment approval is continuous delivery. Approving a pull request is not a deployment approval.
+
+</details>
+
+<details>
+<summary><b>Why keep CI if CD runs the tests too?</b></summary>
+
+CI checks a proposed change before the merge. CD checks the merged revision right before it deploys. Repeating cheap checks is deliberate here. A reusable workflow can reduce the duplication later.
+
+</details>
+
+<details>
+<summary><b>Why not deploy straight from a pull request?</b></summary>
+
+A pull request can hold code nobody has reviewed. You deploy from `main`, which holds reviewed code, and that keeps the credential away from the pull request checks. Repository write permissions and rules still matter.
+
+</details>
+
+<details>
+<summary><b>Does GitHub use my Databricks login?</b></summary>
+
+No. A hosted runner is a separate machine. It needs its own authorized, unattended credential. `FREE` is a profile name on your laptop, not an identity you can carry.
+
+</details>
+
+<details>
+<summary><b>Why use a PAT if OAuth is better?</b></summary>
+
+A PAT is a short-lived lab option, only for a workspace that allows it. For teams, use a dedicated service principal with workload identity federation or M2M OAuth. Never use a personal production credential.
+
+</details>
+
+<details>
+<summary><b>Is a GitHub secret a Databricks permission?</b></summary>
+
+No. GitHub stores the credential. Databricks still signs in the caller and checks its workspace and object permissions. A secret's name is not a role.
+
+</details>
+
+<details>
+<summary><b>What if the tests pass but bundle validation fails?</b></summary>
+
+The deploy step stops before `bundle deploy`, because the shell stops on a non-zero exit. The verify job can be green while the deploy job fails.
+
+</details>
+
+<details>
+<summary><b>Does a successful deployment run the pipeline?</b></summary>
+
+No. Deployment changes definitions and code. A job runs through **Run now**, a run command, or a trigger. Your schedule stays paused.
+
+</details>
+
+<details>
+<summary><b>Does the release SHA mean every table comes from that release?</b></summary>
+
+No. It records the code revision of the deployed job settings. Table contents come from runs, and they may come from earlier runs.
+
+</details>
+
+<details>
+<summary><b>Why add a target when I already have `dev`?</b></summary>
+
+To avoid replacing your earlier lab jobs. The target name is part of the bundle's state path. It is a separate deployment, not a separate security boundary or a second workspace.
+
+</details>
+
+<details>
+<summary><b>Does GitHub concurrency replace `max_concurrent_runs: 1`?</b></summary>
+
+No. GitHub concurrency controls deployment workflows. Databricks job concurrency controls data-processing runs. The bundle deployment lock is a third safeguard, against two deployment operations at once.
+
+</details>
+
+<details>
+<summary><b>Does every commit deploy, in order?</b></summary>
+
+No. With the default GitHub behavior, a pending run can replace an older pending run. The goal today is to deploy the latest reviewed revision. A process that needs every revision needs a different queue or promotion design.
+
+</details>
+
+<details>
+<summary><b>Can I edit the deployed job in the workspace?</b></summary>
+
+You can if you have permission, but the job then differs from the bundle in Git, and the next deploy may overwrite your edit. Change the YAML through the reviewed workflow instead.
+
+</details>
+
+<details>
+<summary><b>What if a deployment is defective?</b></summary>
+
+Turn off automatic deployment, inspect the deployed state, and go back to a known-good release through a controlled rollback. A code rollback does not undo Delta data or watermarks. Rollback has its own session later.
 
 </details>
 
 ---
 
-## Appendix A — Recover the previous baseline only if it is missing
+## Appendix — Recover the Session 21 and 22 code
 
-**Skip this entire appendix if Step 1B already reports 14 tests and the paused schedule.** This is a pre-class recovery procedure, not part of the one-hour CD lesson.
+**Skip this appendix if Step 1 already shows 14 tests and the paused schedule.** Use it only when that code is missing from your checkout.
 
-First prefer your own completed Session 21/22 branch or committed baseline. Check `git branch -avv`, `git stash list`, `gh pr list --state open` and the saved baseline ZIP. If the delivered work is on a local branch, review it, run the tests and complete its PR. If it is in a stash, inspect `git stash show -u --stat <stash-ref>` (replace the placeholder) before applying to an appropriate recovery branch; use `git stash apply`, not `pop`, to retain the backup. Do not apply a stash onto a partially updated application without inspecting conflicts.
+> [!IMPORTANT]
+> Look for your own work first. Run `git branch -avv`, `git stash list`, and `gh pr list --state open`, and look at your saved baseline ZIP. If the work is on a local branch, review it, run the tests, and finish its pull request. If it is in a stash, run `git stash show -u --stat <stash-ref>` (replace the placeholder), apply it on a recovery branch with `git stash apply` and not `pop`, and check conflicts first. Never apply a stash onto a half-updated application.
 
-If your actual changes are missing and you are back at the exact Session 20 application (10 passing tests), the following blocks restore the previously published Session 21 implementation and Session 22 schedule. They are the original application-update blocks, not a new redesign. If Session 21 is already correct, use only Recovery B on a clean recovery branch.
+The blocks below restore the published Session 21 code and the Session 22 schedule. They are the original update blocks, not a new design. Use them only if your checkout is the exact Session 20 application with 10 passing tests. If Session 21 is already correct, use only Recovery 8, on a clean recovery branch.
 
-### Recovery A — Restore Session 21 from the clean Session 20 application
+### Recovery 1 — Confirm the Session 20 code and create a recovery branch
 
-Confirm the working tree is clean and application code matches the known Session 20 merge (`6280212` in the reference repository). Documentation-only commits are fine:
+**Who:** you.  
+**Starting state:** a clean working tree whose application code matches the Session 20 merge (`6280212` in the reference repository). Documentation-only commits are fine.  
+**Why:** the recovery blocks change files by exact text. They only work on the Session 20 code.
+
+> [!WARNING]
+> Run each recovery block once, in order, and stop at the first failure. If a block says a file already exists, inspect it before you go on.
+
+1. In Git Bash, update `main` and compare the application files with the Session 20 merge:
 
 ```bash
 git switch main && git pull --ff-only origin main
@@ -776,15 +1022,21 @@ git diff --stat 6280212 HEAD -- notebooks resources tests config databricks.yml 
 python -X utf8 -m unittest discover -s tests -v
 ```
 
-**Expected:** no application diff, exactly 10 tests, `OK`. If you have a different commit history, verify the actual application files and baseline; do not reset the repository to the reference hash. If a partial implementation or unexpected diff exists, stop and resolve it first. Then create a new recovery branch:
+**Expected:** no application diff, exactly 10 tests, and `OK`. If your history differs, check the actual application files and do not reset your repository to the reference hash. If you see a partial change or an unexpected diff, stop and sort it out first.
+
+2. Create the recovery branch:
 
 ```bash
 git switch -c recover-sessions21-22
 ```
 
-Run each block once, in order. Stop at the first failure. Existing files must not be overwritten blindly. If a block says a file exists, inspect the existing file before proceeding.
+### Recovery 2 — Create the runtime functions
 
-#### Recovery A1 — Create runtime functions
+**Who:** you.  
+**Starting state:** on `recover-sessions21-22`, and `notebooks/ecomsphere/runtime.py` does not exist.  
+**Why:** the new job tasks call these functions to select datasets, validate them, publish the reject count, and print the report.
+
+1. In Git Bash, run the command. It creates `notebooks/ecomsphere/runtime.py` and stops if the file exists:
 
 ```bash
 if test -e notebooks/ecomsphere/runtime.py; then
@@ -855,7 +1107,15 @@ PY
 fi
 ```
 
-#### Recovery A2 — Create runtime notebook
+**Expected:** the new file `notebooks/ecomsphere/runtime.py`.
+
+### Recovery 3 — Create the runtime notebook
+
+**Who:** you.  
+**Starting state:** `notebooks/runtime_task.py` does not exist.  
+**Why:** the job tasks open one small notebook, which routes to the right function with the same deployed modules as the pipeline.
+
+1. In Git Bash, run the command. It creates `notebooks/runtime_task.py` and stops if the file exists:
 
 ```bash
 if test -e notebooks/runtime_task.py; then
@@ -893,7 +1153,15 @@ PY
 fi
 ```
 
-#### Recovery A3 — Create four runtime tests
+**Expected:** the new file `notebooks/runtime_task.py`.
+
+### Recovery 4 — Create the four runtime tests
+
+**Who:** you.  
+**Starting state:** `tests/test_runtime.py` does not exist.  
+**Why:** the tests check the routing and the task values without Spark, and take the suite from 10 to 14 tests.
+
+1. In Git Bash, run the command. It creates `tests/test_runtime.py` and stops if the file exists:
 
 ```bash
 if test -e tests/test_runtime.py; then
@@ -956,7 +1224,15 @@ PY
 fi
 ```
 
-#### Recovery A4 — Update the dispatcher
+**Expected:** the new file `tests/test_runtime.py`.
+
+### Recovery 5 — Update the dispatcher
+
+**Who:** you.  
+**Starting state:** `notebooks/task.py` has no `parse_batch` import.  
+**Why:** a bad batch number must fail before any table is written, and Silver must publish the reject count only after it succeeds.
+
+1. In Git Bash, run the script. It edits `notebooks/task.py` by exact text, checks that the result compiles, and stops if the file differs from the baseline:
 
 ```bash
 python -X utf8 - <<'PY'
@@ -994,7 +1270,15 @@ print('Dispatcher updated')
 PY
 ```
 
-#### Recovery A5 — Update the job graph
+**Expected:** `Dispatcher updated`.
+
+### Recovery 6 — Update the job graph
+
+**Who:** you.  
+**Starting state:** `resources/jobs.yml` has no `select_datasets` task.  
+**Why:** the job graph adds the dataset selection, the validation loop, and the reject report, and keeps the existing reconciliation task.
+
+1. In Git Bash, run the script. It edits `resources/jobs.yml` by exact text and stops if the file differs from the baseline:
 
 ```bash
 python -X utf8 - <<'PY'
@@ -1095,7 +1379,15 @@ print('Job configuration updated')
 PY
 ```
 
-**Verification:**
+**Expected:** `Job configuration updated`.
+
+### Recovery 7 — Verify the Session 21 code
+
+**Who:** you.  
+**Starting state:** Recovery 2 to 6 are done.  
+**Why:** this proves the restored code compiles and passes before you add the schedule.
+
+1. In Git Bash, compile the code, run the tests, and list the changes:
 
 ```bash
 python -X utf8 -m compileall -q notebooks tests
@@ -1103,11 +1395,18 @@ python -X utf8 -m unittest discover -s tests -v
 git status --short
 ```
 
-Expected: 14 tests, OK; the five Session 21 files are added/modified. If restoring both sessions, proceed to Recovery B. If Session 21 is already present and only Session 22 is missing, start Recovery B from clean synchronized main on a new `recover-sessions21-22` branch.
+**Expected:** 14 tests and `OK`. The five Session 21 files are added or modified. If you restore both sessions, go on to Recovery 8. If Session 21 was already present and only the schedule is missing, start Recovery 8 from a clean, updated `main` on a new `recover-sessions21-22` branch.
 
-### Recovery B — Restore the paused Session 22 schedule
+### Recovery 8 — Restore the paused Session 22 schedule
 
-Confirm all 14 tests pass and the four dynamic tasks exist. If the schedule already exists and is correct, skip the update. The previously published Session 22 block preserves all task definitions.
+**Who:** you.  
+**Starting state:** 14 tests pass and the four dynamic tasks exist.  
+**Why:** the pipeline job needs its 30-minute schedule, paused, because the source batches are simulated.
+
+> [!NOTE]
+> If the schedule already exists and is correct, skip this step.
+
+1. In Git Bash, run the script. It adds the paused schedule and keeps every task definition:
 
 ```bash
 python -X utf8 - <<'PY'
@@ -1142,6 +1441,8 @@ PY
 
 **Expected:** `Paused EcomSphere schedule added`.
 
+2. In Git Bash, run the tests and check the schedule:
+
 ```bash
 python -X utf8 -m unittest discover -s tests -v
 git diff --check
@@ -1149,7 +1450,16 @@ git status --short
 grep -A 3 '^      schedule:' resources/jobs.yml
 ```
 
-Review the actual changes. If both sessions were missing, stage the five intended files below. If only the schedule was missing, staging these already tracked, unchanged Session 21 files is harmless; only `resources/jobs.yml` should appear in the staged diff.
+**Expected:** 14 tests and `OK`, and a schedule block with `pause_status: PAUSED`.
+
+### Recovery 9 — Commit and open the recovery pull request
+
+**Who:** you.  
+**Starting state:** the changes are in your working tree on `recover-sessions21-22`.  
+**Why:** a reviewed pull request puts the restored code on `main` the same way as any other change.
+
+1. Review the actual changes. If both sessions were missing, stage the five files below. If only the schedule was missing, staging the unchanged Session 21 files is harmless, and only `resources/jobs.yml` should show in the staged diff.
+2. In Git Bash, stage the files, commit, and push:
 
 ```bash
 git add notebooks/task.py resources/jobs.yml notebooks/ecomsphere/runtime.py \
@@ -1159,6 +1469,8 @@ git commit -m "Restore completed Session 21 and 22 application baseline"
 git push -u origin recover-sessions21-22
 ```
 
+3. In Git Bash, create the pull request:
+
 ```bash
 gh pr create --base main --head recover-sessions21-22 \
   --title "Restore completed Session 21/22 baseline" \
@@ -1166,28 +1478,33 @@ gh pr create --base main --head recover-sessions21-22 \
 gh pr view --web
 ```
 
-Wait for CI, review and merge through the allowed method. Then return to Step 1B and verify the 14 tests and paused schedule. This restores source code, not historical workspace state, and is not a new live Databricks test. Do not claim an older Session 21 checkpoint from a combined Session 22 recovery commit. No force push or workspace deletion is needed.
+4. Wait for CI, then review and merge the pull request by the method your repository allows.
+5. Go back to Step 1 and check for 14 tests and the paused schedule.  
+   *Recovery restores source code. It does not restore workspace state and is not a new live Databricks test. Do not claim an older Session 21 checkpoint from a combined recovery commit.*
 
 ---
 
-## Appendix B — Enterprise authentication (conceptual extension)
+## Next: service-principal sign-in
 
-The main lab uses an authorized short-lived PAT only where available. This appendix shows what changes in enterprise authentication. It requires separate administrator provisioning and is not a second hands-on task today.
+<details>
+<summary><b>What changes with OAuth M2M and workload identity federation</b></summary>
+
+The main lesson uses a short-lived PAT, only on a workspace that allows it. A team setup needs an administrator and is not a second hands-on task today.
 
 | PAT path | OAuth M2M | Workload identity federation |
 |---|---|---|
 | `DATABRICKS_AUTH_TYPE: pat` | `DATABRICKS_AUTH_TYPE: oauth-m2m` | `DATABRICKS_AUTH_TYPE: github-oidc` |
 | `DATABRICKS_HOST` | `DATABRICKS_HOST` | `DATABRICKS_HOST` |
-| `DATABRICKS_TOKEN` secret | `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` | `DATABRICKS_CLIENT_ID` and authorized federation policy |
-| Credential has a fixed expiration | CLI obtains OAuth access tokens using the client credential | CLI exchanges GitHub OIDC identity for Databricks OAuth credentials |
+| `DATABRICKS_TOKEN` secret | `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` | `DATABRICKS_CLIENT_ID` and an authorized federation policy |
+| The credential has a fixed expiry | The CLI gets OAuth access tokens with the client credential | The CLI exchanges GitHub's OIDC identity for Databricks OAuth credentials |
 
-For federation, an administrator must provision the service principal, assign workspace access and required permissions, and configure a policy bound to the correct repository/ref or approved workflow identity. The calling workflow needs `id-token: write` for the OIDC exchange, in addition to repository read access. Free Edition lacks the account-level administration needed for this provisioning. Do not grant these permissions or copy secrets into a workflow unless the corresponding identity is actually configured.
+For federation, an administrator creates the service principal, gives it workspace access and the permissions it needs, and sets a policy tied to the right repository and ref or workflow identity. The workflow also needs `id-token: write` for the OIDC exchange, besides reading the repository. Free Edition lacks the account-level administration for this.
 
-When switching from a personal identity to a service principal, redesign the bundle root path and job permissions/run identity deliberately; a different authenticated user may produce a different deployment state path. Remove or replace the lab's `CD_EXPECTED_USER` check with an approved service-principal identity check, not an unchecked credential. Formal environment promotion and production governance are subsequent sessions.
+Do not grant these permissions or copy secrets into a workflow unless the matching identity exists. When you switch from a personal identity to a service principal, plan the bundle root path and the job permissions and run identity again, because a different user can give a different deployment state path. Replace the `CD_EXPECTED_USER` check with a check for the service principal. Do not remove it. Environment promotion and production governance come in later sessions.
 
----
+</details>
 
-## References — official documentation
+## References
 
 - [Databricks Free Edition limitations](https://docs.databricks.com/aws/en/getting-started/free-edition-limitations)
 - [Databricks GitHub Actions CI/CD](https://docs.databricks.com/aws/en/dev-tools/ci-cd/github/)
