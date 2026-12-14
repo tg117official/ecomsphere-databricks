@@ -30,7 +30,7 @@ jobs:
       - name: List session folders
         id: list
         run: |
-          sessions=$(ls -d s*/code | sed 's#/code$##' | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')
+          sessions=$(ls -d s*/code | sed 's#/code/*$##' | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')
           echo "sessions=$sessions" >> "$GITHUB_OUTPUT"
           echo "Sessions: $sessions"
 
