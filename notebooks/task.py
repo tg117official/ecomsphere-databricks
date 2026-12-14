@@ -11,6 +11,7 @@ sys.path.insert(0,module_path)
 
 # Import normal Python modules from the synced workspace files (driver-side code only).
 from ecomsphere.context import Context
+from ecomsphere.runtime import parse_batch, publish_reject_count
 from ecomsphere.setup import setup
 from ecomsphere.simulate import generate_sources
 from ecomsphere.ingestion import ingest
@@ -19,8 +20,16 @@ from ecomsphere.gold import model_gold
 from ecomsphere.operations import reconcile, finalize, record_failure, reset
 
 # Each task starts an independent notebook session. Persistent Delta tables and volumes carry state.
-c = Context(spark,dbutils,dbutils.widgets.get('catalog'),dbutils.widgets.get('prefix'),dbutils.widgets.get('run_id'),int(dbutils.widgets.get('batch')))
 stage = dbutils.widgets.get('stage')
+# Reject bad input before Context or any table write. The failure handler
+# cannot create a meaningful batch audit row for a non-existent batch.
+try:
+    batch = parse_batch(dbutils.widgets.get('batch'))
+except ValueError:
+    if stage == 'failure':
+        dbutils.notebook.exit('Invalid batch: no pipeline audit row created')
+    raise
+c = Context(spark,dbutils,dbutils.widgets.get('catalog'),dbutils.widgets.get('prefix'),dbutils.widgets.get('run_id'),batch)
 # Dispatch the requested stage; let exceptions propagate so Jobs can mark failed tasks correctly.
 actions = {
     'setup': setup,
@@ -40,5 +49,8 @@ if stage == 'reset':
     reset(c,dbutils.widgets.get('confirmation'))
 elif stage in actions:
     actions[stage](c)
+    if stage == 'silver':
+        # Publish only after Silver and its quarantine snapshot succeed.
+        publish_reject_count(c)
 else:
     raise ValueError(f'Unknown task stage: {stage}')
