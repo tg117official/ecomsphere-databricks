@@ -1,0 +1,68 @@
+name: S19 CI
+
+# Test every session folder (sNN/code) when its code changes, and on request.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['s*/code/**', '.github/workflows/s19-ci.yml']
+  push:
+    branches: [main]
+    paths: ['s*/code/**', '.github/workflows/s19-ci.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: Find session folders
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sessions: ${{ steps.list.outputs.sessions }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Every folder named sNN/code is tested, so new sessions need no workflow change.
+      - name: List session folders
+        id: list
+        run: |
+          sessions=$(ls -d s*/code | sed 's#/code/*$##' | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')
+          echo "sessions=$sessions" >> "$GITHUB_OUTPUT"
+          echo "Sessions: $sessions"
+
+  verify:
+    name: Checks for ${{ matrix.session }}
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        session: ${{ fromJSON(needs.discover.outputs.sessions) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.session }}/code
+    steps:
+      # Obtain the source revision associated with this workflow run.
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Match the Python 3.12 major/minor runtime used by the lab.
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      # Detect Python syntax errors without executing application jobs.
+      - name: Check Python syntax
+        run: python -X utf8 -m compileall -q notebooks tests
+
+      # Execute all local tests and propagate a nonzero exit code on failure.
+      - name: Run application tests
+        run: python -X utf8 -m unittest discover -s tests -v

@@ -1,0 +1,155 @@
+# A master job with parallel ingestion and a downstream success gate.
+# No classic cluster configuration is required for serverless notebook tasks.
+resources:
+  jobs:
+    ecomsphere_pipeline:
+      name: ecomsphere-session17-pipeline
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      parameters:
+        - name: batch
+          default: "1"
+        # Default is safe: only an explicit YES triggers the teaching failure.
+        - name: demo_fail
+          default: "NO"
+      tasks:
+        - task_key: setup
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: setup
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: generate_sources
+          depends_on:
+            - task_key: setup
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: simulate
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        # Both tasks depend on the same completed source generation.
+        - task_key: ingest_relational
+          depends_on:
+            - task_key: generate_sources
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: ingest_relational
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: ingest_files
+          depends_on:
+            - task_key: generate_sources
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: ingest_files
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: quality_and_silver
+          depends_on:
+            - task_key: ingest_relational
+            - task_key: ingest_files
+          run_if: ALL_SUCCESS
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: silver
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: gold_modeling
+          depends_on:
+            - task_key: quality_and_silver
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: gold
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: reconciliation
+          depends_on:
+            - task_key: gold_modeling
+          # One configured retry; disable extra serverless optimization retries.
+          max_retries: 1
+          min_retry_interval_millis: 0
+          disable_auto_optimization: true
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: reconcile
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: finalize
+          depends_on:
+            - task_key: reconciliation
+          run_if: ALL_SUCCESS
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: finalize
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: record_failure
+          depends_on:
+            - task_key: setup
+            - task_key: generate_sources
+            - task_key: ingest_relational
+            - task_key: ingest_files
+            - task_key: quality_and_silver
+            - task_key: gold_modeling
+            - task_key: reconciliation
+            - task_key: finalize
+          run_if: AT_LEAST_ONE_FAILED
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: failure
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+    # Run only when no pipeline job is active. Explicit confirmation is mandatory.
+    ecomsphere_reset:
+      name: ecomsphere-session17-reset
+      max_concurrent_runs: 1
+      parameters:
+        - name: confirmation
+          default: "NO"
+      tasks:
+        - task_key: reset
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: reset
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
