@@ -1,0 +1,221 @@
+# A master job with parallel ingestion and a downstream success gate.
+# No classic cluster configuration is required for serverless notebook tasks.
+resources:
+  jobs:
+    ecomsphere_pipeline:
+      name: ecomsphere-session17-pipeline
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      # Run every 30 minutes in production-style configuration.
+      # Keep this training job paused: its source batches are simulated.
+      schedule:
+        quartz_cron_expression: "0 0/30 * * * ?"
+        timezone_id: Asia/Kolkata
+        pause_status: PAUSED
+      parameters:
+        - name: batch
+          default: "1"
+        # Default is safe: only an explicit YES triggers the teaching failure.
+        - name: demo_fail
+          default: "NO"
+      tasks:
+        - task_key: setup
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: setup
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: generate_sources
+          depends_on:
+            - task_key: setup
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: simulate
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        # Both tasks depend on the same completed source generation.
+        - task_key: ingest_relational
+          depends_on:
+            - task_key: generate_sources
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: ingest_relational
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: ingest_files
+          depends_on:
+            - task_key: generate_sources
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: ingest_files
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        # A metadata query publishes a small array of selected dataset names.
+        - task_key: select_datasets
+          depends_on:
+            - task_key: ingest_relational
+            - task_key: ingest_files
+          run_if: ALL_SUCCESS
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/runtime_task.py
+            base_parameters:
+              stage: select
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        # Databricks creates one read-only nested task per array element.
+        - task_key: validate_datasets
+          depends_on:
+            - task_key: select_datasets
+          run_if: ALL_SUCCESS
+          for_each_task:
+            inputs: "{{tasks.select_datasets.values.datasets}}"
+            concurrency: 2
+            task:
+              task_key: validate_one_dataset
+              max_retries: 0
+              notebook_task:
+                notebook_path: ../notebooks/runtime_task.py
+                base_parameters:
+                  stage: validate
+                  dataset: "{{input}}"
+                  catalog: ${var.catalog}
+                  prefix: ${var.prefix}
+                  run_id: "{{job.run_id}}"
+                  module_path: ${workspace.file_path}/notebooks
+        - task_key: quality_and_silver
+          depends_on:
+            - task_key: validate_datasets
+          run_if: ALL_SUCCESS
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: silver
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: gold_modeling
+          depends_on:
+            - task_key: quality_and_silver
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: gold
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: reconciliation
+          depends_on:
+            - task_key: gold_modeling
+          # One configured retry; disable extra serverless optimization retries.
+          max_retries: 1
+          min_retry_interval_millis: 0
+          disable_auto_optimization: true
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: reconcile
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: finalize
+          depends_on:
+            - task_key: reconciliation
+          run_if: ALL_SUCCESS
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: finalize
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        # Reporting is post-commit, not a dependency of finalize.
+        - task_key: has_rejects
+          depends_on:
+            - task_key: quality_and_silver
+            - task_key: finalize
+          run_if: ALL_SUCCESS
+          condition_task:
+            left: "{{tasks.quality_and_silver.values.reject_count}}"
+            op: GREATER_THAN
+            right: "0"
+        - task_key: quarantine_report
+          depends_on:
+            - task_key: has_rejects
+              outcome: "true"
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/runtime_task.py
+            base_parameters:
+              stage: report
+              reject_count: "{{tasks.quality_and_silver.values.reject_count}}"
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+        - task_key: record_failure
+          depends_on:
+            - task_key: setup
+            - task_key: generate_sources
+            - task_key: ingest_relational
+            - task_key: ingest_files
+            - task_key: select_datasets
+            - task_key: validate_datasets
+            - task_key: quality_and_silver
+            - task_key: gold_modeling
+            - task_key: reconciliation
+            - task_key: finalize
+          run_if: AT_LEAST_ONE_FAILED
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: failure
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
+    # Run only when no pipeline job is active. Explicit confirmation is mandatory.
+    ecomsphere_reset:
+      name: ecomsphere-session17-reset
+      max_concurrent_runs: 1
+      parameters:
+        - name: confirmation
+          default: "NO"
+      tasks:
+        - task_key: reset
+          max_retries: 0
+          notebook_task:
+            notebook_path: ../notebooks/task.py
+            base_parameters:
+              stage: reset
+              catalog: ${var.catalog}
+              prefix: ${var.prefix}
+              run_id: "{{job.run_id}}"
+              module_path: ${workspace.file_path}/notebooks
