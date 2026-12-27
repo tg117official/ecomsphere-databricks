@@ -6,8 +6,12 @@
 
 **The problem**
 
-- A change can pass every test, finish with a green job, and still publish a wrong number.
-- When that happens, you need to know what is running, what ran well before, and how to get back.
+A new version of EcomSphere passes its tests and finishes green, but daily sales now show the wrong average order value. You need to answer:
+
+- Which version of the code is running?
+- Which version last gave the correct number?
+- How do you go back to it, and correct the data?
+- How do you stop the fault from returning in the next release?
 
 **What you build**
 
@@ -17,12 +21,23 @@
 
 **What you will see**
 
-| Moment | Release on the job | Average order value |
-|---|---|---:|
-| First release, job run | `v1` | 110.00 |
-| Bad release, job run | `v2` | 220.00 (wrong) |
-| Rolled back, job not run yet | `v1` | 220.00 (still wrong) |
-| Rolled back, job run | `v1` | 110.00 |
+The data is one day of simulated sales: two orders of 110 each, so revenue is 220 and the correct average order value is 110.
+
+| Moment | Code on `main` | Live release | Average in Gold |
+|---|---|---|---:|
+| First release, job run | `v1` | `v1` | 110.00 |
+| Bad release, job run | `v2` | `v2` | 220.00 (wrong) |
+| Rolled back, job not run yet | `v2` | `v1` | 220.00 (still wrong) |
+| Rolled back, job run | `v2` | `v1` | 110.00 |
+| `main` fixed and released | `v3` | `v3` | 110.00 |
+
+**Three things to keep apart**
+
+| What | Where it lives | What changes it |
+|---|---|---|
+| **Code on `main`** | GitHub | A commit or a revert |
+| **Live release** | The deployed Databricks job | A release deploy |
+| **Published data** | The Gold table | A job run, or a data fix |
 
 **Approaches, one after the other**
 
@@ -79,9 +94,13 @@ Your working folder and private repository: /d/TG117/Work/s28-release
 
 ```mermaid
 flowchart LR
- C[Commit] -->|tag| T[v1, v2, v3]
- T -->|S28 Release| J[Deployed job]
- J -->|run| G[Gold table]
+ A["Tag a commit"] --> B["Deploy the tag"]
+ B --> C["Run the job"]
+ C --> D{"Number correct?"}
+ D -->|Yes| E["Keep the release"]
+ D -->|No| F["Deploy the last good tag"]
+ F --> G["Run again to repair Gold"]
+ G --> H["Revert the bad commit"]
 ```
 
 A deploy changes the **job**. Only a run changes the **table**. The schedule stays **PAUSED** all session.
@@ -270,6 +289,9 @@ gh secret list
 **Starting state:** no catalog named `cl_ex_28` exists.  
 **Why:** the released job writes its tables here.
 
+> [!IMPORTANT]
+> Use a `cl_ex_28` that nothing else writes to. The table history in Step 12 counts on a clean start.
+
 1. In your Databricks workspace, select **SQL Editor** in the left sidebar and open a new query.
 2. Run this statement with your SQL warehouse:
 
@@ -294,6 +316,13 @@ SHOW CATALOGS LIKE 'cl_ex_28';
 **Who:** you.  
 **Starting state:** `code/databricks.yml` has no `s28_release` target.  
 **Why:** the released jobs get their own catalog, names, and release tag.
+
+| Setting in `s28_release` | What it does |
+|---|---|
+| `catalog`, `prefix` | Keep today's data separate |
+| `name_prefix` | Marks today's jobs with `[s28 <user>]` |
+| `release_sha` | Writes the deployed commit ID on each job, as a job tag |
+| `lock` | Stops two deploys from writing at the same time |
 
 1. In Git Bash, run this block, which adds the target to the end of `databricks.yml`:  
    *It stops with a message if the target is already there.*
@@ -346,6 +375,18 @@ databricks bundle validate -t s28_release -p FREE
 **Who:** you.  
 **Starting state:** you have no workflow and no `scripts` folder.  
 **Why:** the workflow is the one way a release reaches the workspace.
+
+```mermaid
+flowchart LR
+ A["You enter a tag"] --> B["Check out the tag"]
+ B --> C{"On main?"}
+ C -->|No| X["Stop"]
+ C -->|Yes| D["Run 14 tests"]
+ D --> E["Check the sign-in"]
+ E --> F["Deploy with release_sha"]
+```
+
+A failed check or test stops the run before the deploy.
 
 1. In Git Bash, create the workflow in one block:  
    *It does nothing if the file already exists.*
@@ -444,6 +485,12 @@ jobs:
 YML
 fi
 ```
+
+| Helper command | What it does | Runs the data job? |
+|---|---|:---:|
+| `release <tag>` | Creates the GitHub release, starts `S28 Release`, and waits | No |
+| `live` | Shows which tag is on the deployed job | No |
+| `run` | Runs the deployed job with batch 1 | Yes |
 
 2. Create the helper script in one block:  
    *It gives you `release`, `live`, and `run`, so you never retype long commands.*
@@ -590,7 +637,11 @@ SELECT total_orders, total_revenue, avg_order_value
 FROM cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales;
 ```
 
-**Expected:** 2 orders, revenue 220.00, average order value 110.00. Two orders of 110 each average 110.
+**Expected:** one row. Two orders of 110 each average 110.
+
+| total_orders | total_revenue | avg_order_value |
+|---:|---:|---:|
+| 2 | 220.00 | 110.00 |
 
 ---
 
@@ -601,6 +652,12 @@ FROM cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales;
 **Who:** you.  
 **Starting state:** `v1` is live and the average is 110.00.  
 **Why:** you need a fault that tests and the job do not catch.
+
+| For this one day | `v1` | `v2` |
+|---|---:|---:|
+| Total revenue | 220 | 220 |
+| Divided by | 2 orders | 1 date |
+| Average order value | 110 | 220 |
 
 1. In Git Bash, change what the average is divided by, in `gold.py`:  
    *It now divides by the number of days, not the number of orders.*
@@ -673,7 +730,11 @@ SELECT total_orders, total_revenue, avg_order_value
 FROM cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales;
 ```
 
-**Expected:** 2 orders, revenue 220.00, average order value **220.00**. Orders and revenue are right, and the average is wrong.
+**Expected:** orders and revenue are right, and the average is wrong.
+
+| total_orders | total_revenue | avg_order_value |
+|---:|---:|---:|
+| 2 | 220.00 | **220.00** |
 
 <details>
 <summary><b>Why the job did not catch it</b></summary>
@@ -685,6 +746,12 @@ The job's `reconciliation` task checks the line count and the revenue of this ta
 ---
 
 ## Part D — Roll back and repair
+
+```mermaid
+flowchart LR
+ A["Live v2, Gold 220"] -->|Step 11: deploy v1| B["Live v1, Gold 220"]
+ B -->|Step 12: run the job| C["Live v1, Gold 110"]
+```
 
 ### Step 11 — Roll back the code
 
@@ -752,7 +819,13 @@ FROM cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales;
 DESCRIBE HISTORY cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales;
 ```
 
-**Expected:** three versions, one for each job run.
+**Expected:** three versions in a clean lab, one for each job run. The history shows versions and times, not release names or averages.
+
+   | Table version | Written by | Average it holds |
+   |---:|---|---:|
+   | 0 | The `v1` run | 110.00 |
+   | 1 | The `v2` run | 220.00 |
+   | 2 | The run after the rollback | 110.00 |
 
 4. Run this query, which reads the table as it was after the bad run:
 
@@ -761,7 +834,7 @@ SELECT avg_order_value
 FROM cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales VERSION AS OF 1;
 ```
 
-**Expected:** 220.00. The history shows what readers saw while `v2` was live.
+**Expected:** 220.00, what readers saw while `v2` was live. The query only reads; the table still holds 110.00.
 
 ---
 
@@ -772,6 +845,11 @@ FROM cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales VERSION AS OF 1;
 **Who:** you.  
 **Starting state:** `v1` is live. `main` still holds the change from `v2`.  
 **Why:** the next release is made from `main`, so it would bring the fault back.
+
+```mermaid
+flowchart LR
+ A["v1: good"] --> B["v2: bad"] --> C["v3: revert of v2"]
+```
 
 1. In Git Bash, undo the commit that `v2` names:  
    *`revert` adds a new commit and keeps the history.*
@@ -798,6 +876,17 @@ bash scripts/s28.sh live
 
 > [!NOTE]
 > Never delete or move `v2`. It is the record of what was live.
+
+No job run is needed here. Step 12 already repaired the table.
+
+#### Where you ended
+
+| Question | Answer |
+|---|---|
+| Which release is live? | `v3` |
+| What is on `main`? | The revert commit, tagged `v3` |
+| What is the average in Gold? | 110.00, from the run after the rollback |
+| Can you still trace the bad release? | Yes: tag `v2`, its GitHub release, and the table history |
 
 ---
 
@@ -854,7 +943,8 @@ done
 
 1. If the jobs exist, run items 1 and 2 of Step 14.
 2. Run item 3 of Step 14.
-3. Use a new folder, `/d/TG117/Work/s28-release-2`, and a new repository, `tg117-s28-release-2`, from Step 1.
+3. If you created the secret and token, run items 4 and 5 of Step 14.
+4. Use a new folder, `/d/TG117/Work/s28-release-2`, and a new repository, `tg117-s28-release-2`, from Step 1.
 
 ## Troubleshooting
 
@@ -866,6 +956,8 @@ done
 | `Unexpected Databricks identity`, 401, or 403 | Check the workspace address and the token. An expired token needs a new one: run Step 4 again. |
 | `Failed to acquire deployment lock` | Wait for any other release run to finish. If it repeats, read the whole error and ask the trainer. Never use `--force-lock`. |
 | `Expected one [s28 ...] pipeline job, found 0` | No release has deployed yet. Read the failed release run. |
+| `Expected one [s28 ...] pipeline job, found 2` | Check that you are in your own workspace. Destroy the extra `[s28 …]` job's deployment before you run anything. |
+| `DESCRIBE HISTORY` shows more than three versions | Something else wrote to the table. Find the `v2` run by its time before you use `VERSION AS OF`. |
 | The job run fails at `setup` | Check that `cl_ex_28` exists. |
 | `live` shows `no tag` | The job was deployed from a commit without a tag, such as from your laptop. Release a tag again. |
 | The average stays 220.00 after the rollback run | Run `bash scripts/s28.sh live`. If it shows `v2`, release `v1` again, then run the job. |
@@ -875,6 +967,7 @@ done
 1. You released `v1` again and the number is still wrong. Why?
 2. Why fix `main` after a rollback that already works?
 3. A job is green. What has that proved about the numbers?
+4. Is table version 1 the same thing as tag `v1`?
 
 <details>
 <summary><b>Answers</b></summary>
@@ -882,6 +975,7 @@ done
 1. A deploy changes the job. The table changes only when the job runs.
 2. The next release is built from `main`, which still holds the fault.
 3. Only what its checks read. Today they did not read the average.
+4. No. A tag names a commit of the code. A table version is one state of the data.
 
 </details>
 
