@@ -1,6 +1,6 @@
 # Session 28 — Release management and rollback
 
-**60 minutes · GitHub Actions, GitHub CLI, Git tags, Databricks bundle, Databricks CLI, Delta table history**
+**60 minutes · GitHub Actions, GitHub CLI and web UI, Git tags, Databricks bundle, CLI and web UI, Delta table history**
 
 ## Today at a glance
 
@@ -57,6 +57,22 @@ The data is one day of simulated sales: two orders of 110 each, so revenue is 22
 | 40–55 min | Roll back and repair the table | [Part D](#part-d--roll-back-and-repair) |
 | 55–60 min | Fix `main` with `v3` | [Part E](#part-e--fix-main) |
 | After class | Clean up | [Step 14](#step-14--clean-up) |
+
+## Commands or UI
+
+Where a step has a UI block, use **one** of the two. Do not start the same release or job run both ways: an extra job run adds a table version.
+
+| Action | Commands or SQL | Web UI |
+|---|:---:|:---:|
+| Copy and edit code, commit, tag, push, revert | ✓ | — |
+| Add the two variables | ✓ | ✓ GitHub |
+| Create the token and store it | ✓ | — |
+| Create the catalog | ✓ | ✓ Databricks |
+| Release a tag | ✓ | ✓ GitHub |
+| Check the live release, run the job | ✓ | ✓ Databricks |
+| See table history | ✓ | ✓ Databricks |
+| Read the numbers and old versions | ✓ | — |
+| Clean up | ✓ | — |
 
 ## What you will build
 
@@ -252,11 +268,27 @@ gh variable list
 
 **Expected:** `DATABRICKS_HOST` and `RELEASE_EXPECTED_USER`.
 
+   <details>
+   <summary><b>Add the variables in the GitHub UI instead</b></summary>
+
+   Use this in place of items 2 and 3. Item 1 shows your user name.
+
+   1. In your repository on GitHub, select **Settings**.
+   2. Select **Secrets and variables**, then **Actions**.
+   3. Open the **Variables** tab and select **New repository variable**.
+   4. Enter `RELEASE_EXPECTED_USER` and your Databricks user name, then select **Add variable**.
+   5. Select **New repository variable** again.
+   6. Enter `DATABRICKS_HOST` and your workspace address up to `.com`, then select **Add variable**.
+
+   </details>
+
 ### Step 4 — Create a token and store it as a secret
 
 **Who:** you.  
 **Starting state:** the variables are set. A GitHub runner has no Databricks login.  
 **Why:** the workflow needs its own sign-in to deploy.
+
+This step uses the command only. In the token screen you would pick API scopes by hand and copy the token yourself. The command does neither and never shows the token.
 
 > [!CAUTION]
 > A token is a password. Never print it, paste it into a file or chat, or put it in **Variables**.
@@ -306,6 +338,20 @@ SHOW CATALOGS LIKE 'cl_ex_28';
 ```
 
 **Expected:** one row, `cl_ex_28`.
+
+   <details>
+   <summary><b>Create the catalog in Catalog Explorer instead</b></summary>
+
+   Use this in place of items 1 and 2.
+
+   1. In Databricks, select **Catalog**, then **Create catalog**.
+   2. Enter `cl_ex_28`, keep the type **Standard**, and keep the storage setting offered.
+   3. Select **Create**.
+   4. On **Catalog created!**, select **Configure catalog**, add no grants, and save.
+
+   Then run item 3 to check.
+
+   </details>
 
 ---
 
@@ -612,6 +658,19 @@ bash scripts/s28.sh release v1
 
 **Expected:** the steps of **Release** with green checks.
 
+   <details>
+   <summary><b>Release v1 in the GitHub UI instead</b></summary>
+
+   1. In your repository on GitHub, select **Releases**.
+   2. Select **Draft a new release**.
+   3. In **Choose a tag**, select `v1`.
+   4. Enter `v1` as the title, then select **Publish release**.
+   5. Open the **Actions** tab, then select **S28 Release**.
+   6. Select **Run workflow**, keep branch `main`, and enter `v1`.
+   7. Select **Run workflow**, then open the new run and wait for the green check.
+
+   </details>
+
 3. Ask what is live:
 
 ```bash
@@ -621,6 +680,16 @@ bash scripts/s28.sh live
 
 **Expected:** `Live release: v1` and a short commit ID.
 
+   <details>
+   <summary><b>Check the live release in the UI instead</b></summary>
+
+   1. In Databricks, select **Jobs & Pipelines**, then open `[s28 …] ecomsphere-session17-pipeline`.
+   2. In **Job details**, find the tag `release_sha`.
+   3. In your repository on GitHub, open the list of tags.
+   4. Check that the commit shown for `v1` matches the start of `release_sha`.
+
+   </details>
+
 4. Run the job. It takes about 5 to 10 minutes:
 
 ```bash
@@ -629,6 +698,16 @@ bash scripts/s28.sh run
 ```
 
 **Expected:** `Job run result: SUCCESS`.
+
+   <details>
+   <summary><b>Run the job in the Databricks UI instead</b></summary>
+
+   1. In Databricks, select **Jobs & Pipelines**, then open `[s28 …] ecomsphere-session17-pipeline`.
+   2. Select **Run now**.
+      *The job's defaults are already `batch=1` and `demo_fail=NO`.*
+   3. Open the **Runs** tab and wait until the new run shows **Succeeded**.
+
+   </details>
 
 5. In the **SQL Editor**, run this query, which reads the daily sales numbers:
 
@@ -714,6 +793,19 @@ bash scripts/s28.sh release v2
 
 **Expected:** the steps of **Release** with green checks.
 
+   <details>
+   <summary><b>Release v2 in the GitHub UI instead</b></summary>
+
+   1. In your repository on GitHub, select **Releases**.
+   2. Select **Draft a new release**.
+   3. In **Choose a tag**, select `v2`.
+   4. Enter `v2` as the title, then select **Publish release**.
+   5. Open the **Actions** tab, then select **S28 Release**.
+   6. Select **Run workflow**, keep branch `main`, and enter `v2`.
+   7. Select **Run workflow**, then open the new run and wait for the green check.
+
+   </details>
+
 2. Run the job:
 
 ```bash
@@ -722,6 +814,16 @@ bash scripts/s28.sh run
 ```
 
 **Expected:** `Job run result: SUCCESS`.
+
+   <details>
+   <summary><b>Run the job in the Databricks UI instead</b></summary>
+
+   1. In Databricks, select **Jobs & Pipelines**, then open `[s28 …] ecomsphere-session17-pipeline`.
+   2. Select **Run now**.
+      *The job's defaults are already `batch=1` and `demo_fail=NO`.*
+   3. Open the **Runs** tab and wait until the new run shows **Succeeded**.
+
+   </details>
 
 3. In the **SQL Editor**, run this query:
 
@@ -780,6 +882,28 @@ bash scripts/s28.sh live
 
 **Expected:** green checks, then `Live release: v1`.
 
+   <details>
+   <summary><b>Deploy v1 from the GitHub UI instead</b></summary>
+
+   The `v1` release page already exists, so you only start the workflow.
+
+   1. In your repository on GitHub, open the **Actions** tab.
+   2. Select **S28 Release**, then **Run workflow**.
+   3. Keep branch `main`, enter `v1`, and select **Run workflow**.
+   4. Open the new run and wait for the green check.
+
+   </details>
+
+   <details>
+   <summary><b>Check the live release in the UI instead</b></summary>
+
+   1. In Databricks, select **Jobs & Pipelines**, then open `[s28 …] ecomsphere-session17-pipeline`.
+   2. In **Job details**, find the tag `release_sha`.
+   3. In your repository on GitHub, open the list of tags.
+   4. Check that the commit shown for `v1` matches the start of `release_sha`.
+
+   </details>
+
 3. In the **SQL Editor**, run this query. Do not run the job first:
 
 ```sql
@@ -804,6 +928,16 @@ bash scripts/s28.sh run
 
 **Expected:** `Job run result: SUCCESS`. Running batch 1 again adds no new data.
 
+   <details>
+   <summary><b>Run the job in the Databricks UI instead</b></summary>
+
+   1. In Databricks, select **Jobs & Pipelines**, then open `[s28 …] ecomsphere-session17-pipeline`.
+   2. Select **Run now**.
+      *The job's defaults are already `batch=1` and `demo_fail=NO`.*
+   3. Open the **Runs** tab and wait until the new run shows **Succeeded**.
+
+   </details>
+
 2. In the **SQL Editor**, run this query:
 
 ```sql
@@ -818,6 +952,15 @@ FROM cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales;
 ```sql
 DESCRIBE HISTORY cl_ex_28.ecomsphere17_s28_gold.mart_daily_sales;
 ```
+
+   <details>
+   <summary><b>See the history in Catalog Explorer instead</b></summary>
+
+   1. In Databricks, select **Catalog**, then `cl_ex_28`, then `ecomsphere17_s28_gold`.
+   2. Open the table `mart_daily_sales`.
+   3. Open the **History** tab.
+
+   </details>
 
 **Expected:** three versions in a clean lab, one for each job run. The history shows versions and times, not release names or averages.
 
@@ -873,6 +1016,29 @@ bash scripts/s28.sh live
 ```
 
 **Expected:** green checks, then `Live release: v3`.
+
+   <details>
+   <summary><b>Release v3 in the UI instead</b></summary>
+
+   Use this in place of item 2.
+
+   1. In Git Bash, tag the revert and push it:
+
+   ```bash
+   cd /d/TG117/Work/s28-release
+   git tag -a v3 -m "EcomSphere v3"
+   git push origin main v3
+   ```
+
+   2. In your repository on GitHub, select **Releases**, then **Draft a new release**.
+   3. In **Choose a tag**, select `v3`.
+   4. Enter `v3` as the title, then select **Publish release**.
+   5. Open the **Actions** tab, select **S28 Release**, then **Run workflow**.
+   6. Keep branch `main`, enter `v3`, select **Run workflow**, and wait for the green check.
+   7. In Databricks, select **Jobs & Pipelines**, then open `[s28 …] ecomsphere-session17-pipeline`.
+   8. In **Job details**, check that the tag `release_sha` matches the commit of `v3`.
+
+   </details>
 
 > [!NOTE]
 > Never delete or move `v2`. It is the record of what was live.
