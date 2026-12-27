@@ -1,6 +1,6 @@
 # Session 27 — Production security and governance
 
-**60 minutes · Service principals, Unity Catalog grants, Databricks bundle, Databricks CLI**
+**60 minutes · Service principals, Unity Catalog grants, Databricks bundle, Databricks CLI and web UI**
 
 ## Today at a glance
 
@@ -8,6 +8,9 @@
 
 - The EcomSphere job runs as the person who deployed it. It can do everything that person can do.
 - If that person leaves or loses access, the job stops.
+- A sales analyst needs the final sales figures, not every customer table.
+
+Think of an office. The machine gets its own access card, and the analyst's card opens only the reporting room. Nobody needs the master key.
 
 **What you build**
 
@@ -18,9 +21,9 @@
 
 | Run | What the job's account has | Result |
 |---|---|---|
-| Run 1 | Nothing | Refused: it cannot read the notebooks |
+| Run 1 | No access to the code or the catalogs | Refused: it cannot read the notebooks |
 | Run 2 | View access to the code | Refused: it cannot use the catalog |
-| Run 3 | Two catalog grants | Success |
+| Run 3 | View access and two catalog grants | Success |
 | Run 4 | Same job, pointed at another catalog | Refused |
 
 **Approaches, one after the other**
@@ -39,6 +42,23 @@
 | 15–30 min | Give access one layer at a time | [Part B](#part-b--give-access-one-layer-at-a-time) |
 | 30–50 min | Check who owns and who can read | [Part C](#part-c--check-who-can-read-what) |
 | 50–60 min | Prove a refusal and clean up | [Part D](#part-d--prove-the-limit), [Step 14](#step-14--clean-up) |
+
+## Commands or UI
+
+Where a step has a UI block, use **one** of the two. Never run the same grant or job run both ways.
+
+| Action | Commands or SQL | Databricks UI |
+|---|:---:|:---:|
+| Copy and edit code, deploy, destroy | ✓ | — |
+| Create catalogs | ✓ | ✓ |
+| Create and delete the service principal | ✓ | ✓ |
+| Give yourself **Use** on it | — | ✓ |
+| Start a job and read the result | ✓ | ✓ |
+| Grant data access | ✓ | ✓ |
+| Test what you can read | ✓ | — |
+| Delete catalogs with their tables | ✓ | — |
+
+The code and deploy steps stay as commands, because the bundle files are on your laptop.
 
 ## What you will build
 
@@ -65,7 +85,7 @@ Your working folder: /d/TG117/Work/s27-secure
 | **Application ID** | The service principal's unique ID. Grants and the bundle use it, not the name. |
 | **Run as** | The account a job uses when it runs. In the bundle it is `run_as`. |
 | **Grant** | A permission given on a catalog, schema, or table. |
-| **Owner** | Whoever created an object. The owner can use it and grant on it. |
+| **Owner** | The account that controls an object, normally the one that created it. It can grant on it. |
 | **Least privilege** | Give only the access the work needs. |
 
 ```mermaid
@@ -76,6 +96,16 @@ flowchart LR
  S -->|grants| D[cl_ex_27]
  S -.no grant.-> P[cl_ex_27_private]
 ```
+
+**Three layers of permission**
+
+| Layer | What it controls | Where you set it |
+|---|---|---|
+| **Identity** | Who can manage or use the service principal | Settings, Step 4 |
+| **Deployed code and job** | Who can view or manage them | `databricks.yml`, Step 7 |
+| **Data** | What an account can do in Unity Catalog | Grants, Steps 8 and 11 |
+
+One layer never gives you another. Holding **Use** on an account does not let that account read anything.
 
 <details>
 <summary><b>If you took Session 26: what changes</b></summary>
@@ -174,6 +204,23 @@ CREATE CATALOG IF NOT EXISTS cl_ex_27;
 CREATE CATALOG IF NOT EXISTS cl_ex_27_private;
 ```
 
+   <details>
+   <summary><b>Create the catalogs in Catalog Explorer instead</b></summary>
+
+   Use this in place of items 2 and 3.
+
+   1. In the left sidebar, select **Catalog**.
+   2. Select **Create catalog**.
+   3. Enter `cl_ex_27`, keep the type **Standard**, and keep the storage setting offered.
+   4. Select **Create**.
+   5. On **Catalog created!**, select **Configure catalog**, add no grants, and save.
+      *Opening it with **View catalog** can give all account users `BROWSE`.*
+   6. Repeat items 2 to 5 for `cl_ex_27_private`.
+
+   Then run item 4 to check.
+
+   </details>
+
 4. Run this statement, which lists them:
 
 ```sql
@@ -202,6 +249,19 @@ databricks service-principals list -p FREE -o json | python -c 'import json,sys;
 ```
 
 **Expected:** a line with `ecomsphere-s27-runner` and a long ID. That ID is the **application ID**.
+
+   <details>
+   <summary><b>Create it in the Databricks UI instead</b></summary>
+
+   1. Select your profile icon, then **Settings**.
+   2. Select **Identity and access**.
+   3. Next to **Service principals**, select **Manage**.
+   4. Select **Add service principal**, then **Add new**.
+   5. Enter `ecomsphere-s27-runner` and select **Add**.
+
+   **Expected:** `ecomsphere-s27-runner` in the list. A new one can take a moment to appear in search. Do not create a secret for it.
+
+   </details>
 
 ### Step 4 — Allow yourself to use it
 
@@ -265,12 +325,19 @@ PY
 
 **Expected:** `databricks.yml updated`. The file holds no ID: you pass it when you deploy.
 
+| Key in `databricks.yml` | What it does |
+|---|---|
+| `runner_id` | Receives the application ID at deploy time |
+| `run_as.service_principal_name` | Makes the job's tasks run as that account |
+| `catalog`, `prefix` | Keep today's data separate |
+| `name_prefix` | Marks today's jobs with `[s27 <user>]` |
+
 ## Part B — Give access one layer at a time
 
 ### Step 6 — Run with no access
 
 **Who:** you.  
-**Starting state:** you hold **Use** on the service principal. It has no permission on anything.  
+**Starting state:** you hold **Use** on the service principal. It has no access to the deployed code or the lab catalogs.  
 **Why:** a refusal shows you what is missing, so you grant that and no more.
 
 1. In Git Bash, deploy the target:  
@@ -292,6 +359,20 @@ cd /d/TG117/Work/s27-secure/code
 APP=$(databricks service-principals list -p FREE -o json | python -c 'import json,sys; print(next((s["applicationId"] for s in json.load(sys.stdin) if s["displayName"]=="ecomsphere-s27-runner"), ""))' | tr -d '\r')
 databricks bundle run -t s27_secure -p FREE --var="runner_id=$APP" ecomsphere_pipeline --params batch=1,demo_fail=NO 2>&1 | grep -oE 'Unable to access the notebook "[^"]*"' | sort -u
 ```
+
+   <details>
+   <summary><b>Start and read this run in the UI instead</b></summary>
+
+   1. In the left sidebar, select **Jobs & Pipelines**.
+   2. Open the job `[s27 …] ecomsphere-session17-pipeline`.
+   3. Select **Run now**.
+      *The job's defaults are already `batch=1` and `demo_fail=NO`.*
+   4. Open the **Runs** tab, then select the new run's **Start time**.
+   5. When the run fails, select the failed task in the graph and read its error.
+
+   **Expected:** the error says it is unable to access the notebook.
+
+   </details>
 
 **Expected:** `Unable to access the notebook "/Workspace/Users/<you>/.bundle/.../notebooks/task"`. The code is in your folder, and the job's account cannot read it.
 
@@ -353,6 +434,20 @@ databricks bundle run -t s27_secure -p FREE --var="runner_id=$APP" ecomsphere_pi
 
 **Expected:** `does not have BROWSE on Catalog 'cl_ex_27'`. The code now runs, and the data says no.
 
+   <details>
+   <summary><b>Start and read this run in the UI instead</b></summary>
+
+   1. In the left sidebar, select **Jobs & Pipelines**.
+   2. Open the job `[s27 …] ecomsphere-session17-pipeline`.
+   3. Select **Run now**.
+      *The job's defaults are already `batch=1` and `demo_fail=NO`.*
+   4. Open the **Runs** tab, then select the new run's **Start time**.
+   5. When the run fails, select the failed task in the graph and read its error.
+
+   **Expected:** a permission error that names the catalog `cl_ex_27`. The missing privilege it names can differ, such as `USE CATALOG`.
+
+   </details>
+
 ### Step 8 — Grant the data access the job needs
 
 **Who:** you, as owner of the catalog.  
@@ -372,6 +467,20 @@ databricks service-principals list -p FREE -o json | python -c 'import json,sys;
 GRANT USE CATALOG, CREATE SCHEMA ON CATALOG cl_ex_27 TO `APPLICATION_ID`;
 ```
 
+   <details>
+   <summary><b>Grant in Catalog Explorer instead</b></summary>
+
+   Use this in place of items 1 and 2. You search by name, so you need no ID.
+
+   1. In the left sidebar, select **Catalog**, then `cl_ex_27`.
+   2. Open the **Permissions** tab and select **Grant**.
+   3. Select `ecomsphere-s27-runner`.
+   4. Select only **USE CATALOG** and **CREATE SCHEMA**, then confirm.
+
+   Then run item 3 to check.
+
+   </details>
+
 3. Run this statement, which lists the grants on the catalog:
 
 ```sql
@@ -379,6 +488,11 @@ SHOW GRANTS ON CATALOG cl_ex_27;
 ```
 
 **Expected:** two rows for the application ID: `USE CATALOG` and `CREATE SCHEMA`.
+
+| Privilege | What the job can now do |
+|---|---|
+| `USE CATALOG` | Enter `cl_ex_27` |
+| `CREATE SCHEMA` | Create its own schemas in it, which it then owns |
 
 4. In Git Bash, start batch 1 and do not wait for it:  
    *It takes about 5 minutes.*
@@ -390,6 +504,16 @@ databricks bundle run -t s27_secure -p FREE --var="runner_id=$APP" --no-wait eco
 ```
 
 **Expected:** a run URL. Open it.
+
+   <details>
+   <summary><b>Start this run in the UI instead</b></summary>
+
+   1. In the left sidebar, select **Jobs & Pipelines**.
+   2. Open the job `[s27 …] ecomsphere-session17-pipeline`.
+   3. Select **Run now**.
+   4. Open the **Runs** tab, then select the new run's **Start time**.
+
+   </details>
 
 <details>
 <summary><b>Why not grant ALL PRIVILEGES</b></summary>
@@ -433,6 +557,17 @@ ORDER BY schema_name;
 
 **Expected:** seven `ecomsphere17_s27_` schemas, each owned by the application ID.
 
+   <details>
+   <summary><b>See the owner in Catalog Explorer</b></summary>
+
+   1. In the left sidebar, select **Catalog**, then `cl_ex_27`.
+   2. Select the schema `ecomsphere17_s27_gold`.
+   3. Find **Owner** in its details.
+
+   **Expected:** the service principal, shown by name or by ID. Do not change it.
+
+   </details>
+
 2. Run this query, which reads the Gold sales table:
 
 ```sql
@@ -454,6 +589,16 @@ FROM cl_ex_27.ecomsphere17_s27_gold.fact_sales_order_item;
 GRANT USE SCHEMA, SELECT ON SCHEMA cl_ex_27.ecomsphere17_s27_gold TO `YOUR_EMAIL`;
 ```
 
+   <details>
+   <summary><b>Grant in Catalog Explorer instead</b></summary>
+
+   1. In the left sidebar, select **Catalog**, then `cl_ex_27`, then `ecomsphere17_s27_gold`.
+   2. Open the **Permissions** tab and select **Grant**.
+   3. Enter your sign-in address. You are playing the analyst.
+   4. Select only **USE SCHEMA** and **SELECT**, then confirm.
+
+   </details>
+
 2. Run this query, which reads the Gold sales table again:
 
 ```sql
@@ -470,6 +615,12 @@ SELECT * FROM cl_ex_27.ecomsphere17_s27_silver.silver_customer_profile LIMIT 1;
 ```
 
 **Expected:** an error: no `USE SCHEMA` on the Silver schema. The grant on Gold opened Gold only.
+
+| What the reader tried | Result |
+|---|---|
+| Gold, before the grant | Refused |
+| Gold, after the grant | 2 lines, 220.00 |
+| Silver, after the grant | Refused |
 
 <details>
 <summary><b>Why SELECT alone is not enough</b></summary>
@@ -491,6 +642,16 @@ SHOW GRANTS ON SCHEMA cl_ex_27.ecomsphere17_s27_gold;
 ```
 
 **Expected:** `SELECT` and `USE SCHEMA` for your address. You may also see grants inherited from the catalog.
+
+<details>
+<summary><b>See the grants in Catalog Explorer</b></summary>
+
+1. In the left sidebar, select **Catalog**, then `cl_ex_27`, then `ecomsphere17_s27_gold`.
+2. Open the **Permissions** tab.
+
+**Expected:** your address with `USE SCHEMA` and `SELECT`.
+
+</details>
 
 ---
 
@@ -522,6 +683,20 @@ databricks bundle run -t s27_secure -p FREE --var="runner_id=$APP" --var="catalo
 ```
 
 **Expected:** `does not have BROWSE on Catalog 'cl_ex_27_private'`.
+
+   <details>
+   <summary><b>Start and read this run in the UI instead</b></summary>
+
+   1. In the left sidebar, select **Jobs & Pipelines**.
+   2. Open the job `[s27 …] ecomsphere-session17-pipeline`.
+   3. Select **Run now**.
+      *The job's defaults are already `batch=1` and `demo_fail=NO`.*
+   4. Open the **Runs** tab, then select the new run's **Start time**.
+   5. When the run fails, select the failed task in the graph and read its error.
+
+   **Expected:** a permission error that names the catalog `cl_ex_27_private`. Do not grant access to fix it.
+
+   </details>
 
 3. Deploy the normal settings again:  
    *The deployed job must not stay pointed at the private catalog.*
@@ -555,7 +730,7 @@ databricks bundle destroy -t s27_secure -p FREE --var="runner_id=$APP"
 
 2. Read the list of what will be deleted, then type `y`.
 
-**Expected:** `Destroy complete!`
+**Expected:** `Destroy complete!`. In **Jobs & Pipelines**, the two `[s27 …]` jobs are gone.
 
 > [!CAUTION]
 > The next statements delete whole catalogs. Check that the names are `cl_ex_27` and `cl_ex_27_private` before you run them.
@@ -567,6 +742,8 @@ DROP CATALOG IF EXISTS cl_ex_27 CASCADE;
 DROP CATALOG IF EXISTS cl_ex_27_private CASCADE;
 ```
 
+   *Catalog Explorer cannot delete a catalog that still has schemas, so use SQL.*
+
 4. In Git Bash, delete the service principal:  
    *The block deletes only the account with today's name.*
 
@@ -576,6 +753,18 @@ SP_ID=$(databricks service-principals list -p FREE -o json | python -c 'import j
 ```
 
 **Expected:** `service principal deleted`.
+
+   <details>
+   <summary><b>Remove it in the Databricks UI instead</b></summary>
+
+   1. Select your profile icon, then **Settings**, then **Identity and access**.
+   2. Next to **Service principals**, select **Manage**.
+   3. Select only `ecomsphere-s27-runner`.
+   4. Select **Delete**, then **Delete** again to confirm.
+
+   **Expected:** it is no longer in the list.
+
+   </details>
 
 ### Start again
 
