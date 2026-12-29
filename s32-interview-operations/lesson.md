@@ -1,267 +1,705 @@
 # Session 32 — Operations and Working Life
 
-**EcomSphere interview preparation · 60 minutes**
+**EcomSphere | Data engineering interviews | 60 minutes**
 
-> [!IMPORTANT]
-> This is a training project. Lab results are real. Production volumes, compute and service targets are planning estimates. Claim only work you did yourself.
+> **About this case study:** EcomSphere is an educational project presented as a realistic industry application. Production timings, resources, service objectives, tickets, team roles and incidents are teaching scenarios. The repository implements a smaller working slice. Use this scenario to learn professional responsibilities; distinguish it from your personal employment and measured results.
 
-For each technical answer, give the **decision, reason, evidence and limitation**.
+## Learning path
 
-## Session flow
+| Time | Main questions |
+|---|---|
+| 0–15 min | Q25, Q26, Q27 — orchestration and recovery |
+| 15–28 min | Q29, Q30 — incidents and monitoring |
+| 28–40 min | Q31, Q33 — delivery and security |
+| 40–60 min | Q34, Q36, Q40 — industry working life |
 
-| Time | Topic | Questions |
-|---|---|---|
-| 0–20 min | Orchestration, recovery and monitoring | Q25–Q30 |
-| 20–30 min | Release and security | Q31–Q33 |
-| 30–45 min | The working day and team work | Q34–Q39 |
-| 45–60 min | Stories, reviews and testing | Q40–Q44 |
+All remaining questions are valuable follow-up and mock interview practice. This session is discussion-based; there is no requirement to deploy or reset anything.
 
-## Project facts used in these answers
-
-| Point | Lab (observed) | Full design (estimate) |
-|---|---|---|
-| Sources | 6 relational datasets, 1 JSON feed | 12 relational tables, 3 JSON feeds |
-| Data a day | A few test rows | 12.03 million observations, 9.82 GB raw |
-| Peak day | Not tested | 5 times normal |
-| Run | About 9 minutes, serverless | 75 minutes planned, from 02:00 |
-| Data due | No target | 06:00 IST |
-| Final result | 4 orders, 440.00 revenue | Not measured |
+**Project references:** Paths to application modules below are relative to `s28-release-management-rollback/code/` in the supplied repository. The root CI workflow is `.github/workflows/s19-ci.yml`. The Session 29 release instructions describe the later S29 CI, validation and release workflows. The Session 27 security exercise demonstrates execution identity. Logical schema names such as `meta` use a catalog and an environment-specific prefix at deployment.
 
 ---
 
-## D. Orchestration, release and production support
+## Q25. How is the job orchestrated?
 
-### Q25. How is the job orchestrated?
+Databricks Jobs controls the order of pipeline operations, along with dependencies, parallel execution, retries and failure handling.
 
-Databricks Jobs controls the dependency graph: setup, parallel ingestion, select/validate, Silver, Gold, reconcile and finalize. It passes small task values to For Each/condition tasks and controls retry and failure handling. Python entry points route to reusable modules; tables persist the business data.
+An orchestration task does not need to contain all the processing code. It can call a Python module that performs its assigned responsibility.
 
-| Mechanism | Example |
+### Production job flow
+
+```mermaid
+flowchart TD
+    A["02:00 schedule"] --> B["setup: verify resources and progress"]
+    B --> C["ingest_relational"]
+    B --> D["ingest_files"]
+    C --> E["select_datasets: task value"]
+    D --> E
+    E --> F["validate_datasets: For Each"]
+    F --> G["quality_and_silver"]
+    G --> H["gold_modeling"]
+    H --> I["reconciliation"]
+    I --> J["finalize: commit progress"]
+    J --> K{"has_rejects?"}
+    K -->|Yes| L["quarantine_report"]
+    K -->|No| M["Finish"]
+    L --> M
+    G -. "Example failure" .-> N["record_failure"]
+    I -. "Example failure" .-> N
+```
+
+Both ingress tasks can run together. Validation, quality and Gold depend on successful upstream work. The failure handler is configured to observe failures across the core tasks, not only the two examples shown. In the supplied job a source-generation task prepares exercise inputs before the two ingestion branches; real source systems replace that preparation.
+
+### How is the execution controlled?
+
+| Mechanism | What it means in EcomSphere |
 |---|---|
-| Bundle variable | Catalog/prefix selected at deployment |
-| Job parameter | Fixture batch or teaching failure switch at run time |
-| Task value | Dataset array or reject count passed between tasks |
-| Concurrency / queue | One active writer run for the lab job |
-| Run-if | Failure audit runs after applicable upstream failure |
+| Bundle variable | Select the catalog and namespace during deployment |
+| Job parameter | Runtime input, such as an approved backfill boundary; the example code uses a fixture batch and failure switch |
+| Task value | A small result from one task passed to another task, such as a dataset list or reject count |
+| For Each | Run the same validation for each dataset in the list |
+| Run-if | Define when a downstream task is allowed to execute based on upstream results |
+| Concurrency | Limit how many instances of the job may run at the same time |
+| Queue | Hold another trigger until the configured job concurrency allows it |
 
-Production removes manual fixture selection and uses durable source progress. A scheduled run should not rely on an operator entering batch 1, 2 or 3.
+Example: `select_datasets` publishes a list such as customer, orders and order_event_log. The For Each validation task receives each name and checks that dataset independently. After Silver, a reject count can control whether a quarantine report runs.
 
-### Q26. What is the difference between retry, repair, rerun and rollback?
+The production schedule runs daily without a manual numbered batch. Relational state comes from the committed source watermark and file state from the checkpoint. Concurrency 1 prevents overlapping runs of this writer job; other jobs still require coordination if they can write the same data.
 
-| Action | Purpose |
-|---|---|
-| Retry | Repeat a failed task under the job's retry policy. |
-| Repair | Rerun unsuccessful tasks and required dependencies in the same multi-task job run, when safe. |
-| Fresh rerun | Start another job run from the correct durable processing position. |
-| Code rollback | Redeploy an earlier application version. |
-| Data recovery | Correct/rebuild data or restore a verified table version where appropriate. |
-
-Repair is not always safe: tasks may have partial writes or incompatible configuration changes. Inspect written data and checkpoint state first. Run 4 was a **fresh rerun**, not a Repair Run. [D7]
-
-### Q27. The job fails after Gold has already changed. How do you recover?
-
-Use the actual Run 2 → Run 3 → Run 4 sequence. Run 2 failed at reconciliation after writing 330.00 to Gold; the committed watermark stayed at Batch 1. Run 3 refused the next batch. Run 4 reran the pending work and committed Batch 2 without duplicate Bronze writes.
-
-A multi-task job is not one transaction for all tables. Each Delta write may have committed. A successful code rollback alone does not undo those writes. Inspect job logs, load control, watermark, quarantine and Delta history before deciding whether to repair, rerun or recover the data.
-
-### Q28. How would you avoid publishing incorrect Gold output?
-
-The lab shows why this matters: Gold changed before reconciliation. In production, build a new candidate output in isolated staging or a versioned publication model, verify it, then update the consumer-facing approved version or pointer. Retain the last approved version until publication succeeds. Design recovery for both the publication state and watermark; do not assume separate table operations become atomic together.
-
-### Q29. The daily job fails at 04:00; the report is due at 06:00. What do you do?
-
-There are 120 minutes left. A full normal replay is budgeted at 75 minutes, leaving 45 minutes for diagnosis, coordination and publication, **if** its input is ready and the benchmark holds. On a peak day, a three-hour replay cannot finish by 06:00.
-
-- Check the failed task, the last approved output and durable progress.
-- Identify the affected business outputs and classify the failure.
-- Inform on-call/incident owner and affected users early; provide a next update time, not a fabricated ETA.
-- Choose the smallest safe repair or rerun after fixing the cause.
-- Verify quality and reconciled metrics before declaring recovery.
-- Document the incident, impact, root cause and preventive work.
-
-### Q30. What do you monitor? What are SLA, SLO, freshness and backlog?
-
-| Term | Meaning in this project |
-|---|---|
-| SLA (Service Level Agreement) | An agreed commitment with the consumer; the example delivery deadline is 06:00 IST. |
-| SLO (Service Level Objective) | An internal measurable reliability target; for example, at least 99% of scheduled daily outputs available by 06:00 IST over a defined rolling year. This percentage is illustrative, not an actual EcomSphere agreement. |
-| Freshness | How current the latest available approved data is compared with its expected source period. |
-| Backlog | Work waiting to be processed, such as unprocessed files or changes. |
-| Latency | Time from source event/extraction to approved availability, with clearly defined start/end. |
-| DQ metrics | Checked, passed, rejected and reconciled records/amounts. |
-
-The 03:15 normal and 05:00 peak finish times are operational planning targets, not measured reliability percentages.
-
-Monitor failures, task durations, outdated watermark, missing files, row-count deviations, reject rates, unknown dimension keys, freshness and cost. Job notifications support failure and duration monitoring; audit/control tables provide business-level evidence. Production users with access can also inspect relevant Databricks system tables and file state. [D4, D8]
-
-### Q31. How does code reach production? What if a bad release passes unit tests?
-
-Branch → PR → CI → reviewed merge → deploy selected commit to Test → run → verify actual output → approve release → deploy via bundle. The lab validated v1 on Test and tagged the released job with its commit SHA. Unit tests do not prove that real output in a workspace is correct.
-
-Use protected branches, approval gates and production deployment identities in the proposed industry process. The rehearsal configured a CI workflow but had no PR run in that repository. Test validation and release did run.
-
-### Q32. How do you handle a production release, rollback and data correction?
-
-Keep immutable version identifiers, deployment approvals, runbooks and a known-good release. Stop affected schedules/publication if necessary, validate the previous code against the current data/schema, redeploy it, then repair data explicitly. A compatible schema migration might be needed before rolling code back. Run reconciliation and check the approved business output.
-
-### Q33. How do you secure data and credentials across environments?
-
-- Separate Dev/Test/Production objects and preferably appropriate workspace isolation; never point Test at production data by accident.
-- Distinguish authentication (who connects), execution identity (`run_as`) and authorization (what the identity may do).
-- Use least privilege, groups, Unity Catalog grants and controlled secrets or workload identity. Do not put credentials in the repository.
-- Limit access to Bronze personal data; analysts normally use approved Gold data. Apply access restrictions, masking where appropriate, and approved retention/deletion processes.
-- Verify that test analysts cannot access data outside their scope. The lab release target uses the configured training identity; a service-principal arrangement is a production design choice.
+**Project connection:** `resources/jobs.yml`, `databricks.yml`, `notebooks/task.py`, `notebooks/runtime_task.py`, `notebooks/ecomsphere/runtime.py`. In the supplied job, the schedule is paused and the timing configuration is for rehearsal; the case study uses the 02:00 IST daily schedule.
 
 ---
 
-## E. How a data engineer works
+## Q26. What is the difference between retry, repair, rerun and rollback?
 
-This is an example of how a team might run the full design. Roles and timings differ between companies. It is not a record of work you have done.
-
-### A typical normal working day
-
-| Time (IST) | Activity | Evidence or output |
+| Action | Example problem | What happens |
 |---|---|---|
-| 02:00–03:15 | Scheduled batch runs automatically; on-call handles alerts if necessary | Jobs, control/audit records, monitoring |
-| By 06:00 | Approved reporting data must be ready | Freshness and publication record |
-| 09:00–09:20 | Review overnight outcome, freshness, quarantine, alerts, handover and ticket priorities | Daily health check, incident notes |
-| 09:30–09:45 | Stand-up: yesterday's progress, today's plan, blockers | Team updates, owner/ETA |
-| 09:45–12:30 | Investigate a defect or build a planned feature | SQL analysis, PySpark changes, tests |
-| 13:30–15:00 | Validate changes in Dev/Test; review source/downstream impacts | Test run, DQ proof, code review |
-| 15:00–16:00 | Coordinate requirements/UAT or review another engineer's PR | Acceptance criteria, PR feedback |
-| 16:00–17:30 | Merge/release when approved, documentation, backlog, handover | Release SHA, runbook, ticket status |
+| Retry | A temporary source connection timeout | The failed task is attempted again according to policy |
+| Repair | Reconciliation fails while upstream writes are correct and reusable | Rerun unsuccessful tasks and required dependencies in the same job run, if safe |
+| Fresh rerun | The failed input window must be processed again | Start a new job run using the correct durable progress |
+| Code rollback | A newly released transformation contains a bug | Deploy the previously approved compatible code version |
+| Data recovery | Incorrect data has already been written | Correct or rebuild affected data, or restore a verified table version when appropriate |
 
-The 02:00 schedule is automated; a 09:00 engineer's routine does not replace overnight on-call ownership. A 04:00 incident is handled by the assigned on-call/support process, not by waiting until the morning. Release timing is illustrative and must follow change windows and approvals.
+### How to choose the action
 
-### Common roles
+```mermaid
+flowchart TD
+    A["Job or data problem"] --> B{"Temporary task failure?"}
+    B -->|Yes| C["Retry if safe"]
+    B -->|No| D{"Written outputs correct and reusable?"}
+    D -->|Yes| E["Consider repair run"]
+    D -->|No| F{"Released code is faulty?"}
+    F -->|Yes| G["Stop impact; roll back/fix code"]
+    F -->|No| H["Correct input/state"]
+    G --> I["Recover affected data, then rerun safely"]
+    H --> I
+    E --> J["Reconcile"]
+    C --> J
+    I --> J
+```
 
-| Role | What they usually own |
-|---|---|
-| Data engineer | Source integration, transformations, jobs, tests, quality, recovery and documentation |
-| Source application owner / DBA | OLTP schema, change semantics, access and extraction load limits |
-| Business analyst / product owner | Business definitions, priority, acceptance and data availability needs |
-| BI / analytics engineer | Semantic model, dashboards, report validation and consumer requirements |
-| QA / test engineer | Test scenarios, acceptance evidence, regression and defect tracking |
-| Platform / cloud engineer | Networking, identities, policies, quotas, compute, cost and deployment foundation |
-| Data steward / security owner | Data classification, access, privacy and retention policy |
-| On-call / support engineer | Incident response and coordination; responsibilities may rotate |
-| Tech lead / architect | Design reviews, standards, trade-offs, risks and technical decisions |
+A repair can be unsafe if an earlier task wrote incorrect data or a code/configuration change invalidates its output. Inspect the data and processing state first. A code rollback does not automatically undo committed Delta writes.
 
-Small teams may combine these roles. Do not assume every project has a separate person for each.
+**Project connection:** Retry and failure rules in `resources/jobs.yml`; Jobs run output; `operations.py`, `meta.load_control`, `meta.cdc_watermark` and Delta history.
+
+---
+
+## Q27. The job fails after Gold has already changed. How do you recover?
+
+### Scenario
+
+Yesterday's approved data contained 4,000,000 worth of sales revenue for the reporting window. During today's refresh, a Gold table write completes, but reconciliation finds an unexpected difference. The job fails before the relational watermark is committed.
+
+| State | Before the run | At failure |
+|---|---|---|
+| Last approved sales output | 4,000,000 | Still the old approved reference, if publication is gated |
+| Gold candidate table | Prior version | New version exists; not yet verified |
+| Relational watermark | Previous successful position | Still previous successful position |
+| Job | Previous success | Reconciliation failed |
+
+The exact numbers above are illustrative. The key point is that one table can be successfully written before the entire pipeline fails.
 
 ```mermaid
 flowchart LR
-    R["Business request"] --> T["Ticket + acceptance criteria"]
-    T --> D["Design + impact review"]
-    D --> C["Branch, code, tests"]
-    C --> P["Pull request + review"]
-    P --> V["Test deployment + validation"]
-    V --> U["Business acceptance / approval"]
-    U --> L["Release + monitoring"]
-    L --> N["Close ticket + documentation"]
+    A["Bronze written"] --> B["Silver written"]
+    B --> C["Gold write commits"]
+    C --> D["Reconciliation FAILS"]
+    D --> E["Watermark not advanced"]
+    D --> F["Inspect writes and audit"]
+    F --> G["Correct problem"]
+    G --> H["Repair or rerun pending window"]
+    H --> I["Reconcile and finalize"]
 ```
 
-### Q34. How does your working day start?
+### Recovery procedure
 
-In an industry scenario, I would first check the production run status, published freshness, errors and any overnight incident. Then I review rejects and source changes that require action, communicate blockers, join the stand-up and start the highest-priority ticket. I also maintain code reviews, tests and documentation. I distinguish operational support from planned feature development.
+1. Identify the failed task and specific mismatch.
+2. Check the current committed watermark and pending extraction window.
+3. Inspect read/write counts, quarantine and Delta table history.
+4. Restrict access to incorrect outputs or retain the last approved publication if available.
+5. Fix the underlying problem; choose a repair only if upstream data is reusable. Otherwise start a fresh duplicate-safe rerun.
+6. Validate Silver, fact, OBT and marts by grain and measures before approving output.
+7. Commit progress and record successful recovery.
 
-### Q35. What happens during sprint planning, stand-up and retrospective?
+**Why do we not advance the watermark immediately after ingestion?** If later processing fails, the next run might otherwise skip input that has not been fully validated. File checkpoints are separate: already ingested files must remain recoverable from Bronze.
 
-- **Backlog:** prioritized work waiting to be addressed.
-- **Sprint:** a planned period for a team to deliver an agreed set of tasks, for example two weeks. The actual cadence varies.
-- **Ticket:** a work item with context, priority, owner and acceptance criteria (for example, in Jira or Azure Boards).
-- **Stand-up:** share progress, next step and blockers; not a long technical debugging meeting.
-- **Retrospective:** discuss what worked, what did not, and how to improve the way of working.
-
-Example stand-up: “Yesterday I added the order total rule and tested the existing cases. Today I will validate the correction path in Test. I am waiting for the source owner to confirm the treatment of shipping amounts.”
-
-### Q36. A stakeholder asks for a new metric. How do you turn this into real work?
-
-**Example ticket (illustrative):** ECOM-214 — Fulfilment completion rate in the Gold mart.
-
-| Field | Example |
-|---|---|
-| Request | Operations wants daily delivered orders divided by eligible shipped orders for an agreed cohort. |
-| Clarify | Cohort date, partial shipments, cancellation handling, duplicate shipment events, denominator zero, late delivery and timezone. |
-| Impact | Shipment source, Silver shipment context, a Gold fulfilment summary, downstream dashboards and tests. |
-| Acceptance criteria | Approved metric definition; one order counted once; zero-input case defined; test fixtures reconcile; late completion updates the affected period; no regression of sales totals; report deadline retained. |
-| Delivery path | Design review → branch/change → unit and integration tests → PR → Test/UAT → approved release → monitor. |
-
-**UAT (User Acceptance Testing)** means business users confirm that the result meets the requirement, not just that the code runs.
-
-This is a hypothetical feature, not a deployed mart in the teaching slice.
-
-### Q37. How do you collaborate when a source system changes its schema?
-
-Ask the source owner for the contract, effective date and migration path. Identify dependent tables and reports through lineage/configuration. Agree compatibility and a Test sample, review the change with downstream users, implement the migration and verify old/new records. Coordinate the release window and document rollback/recovery.
-
-### Q38. How do you communicate during a production incident?
-
-Give concise, factual updates covering impact, current state, ownership, workaround and next update time.
-
-**Illustrative 04:10 update:** “Daily sales refresh is delayed because reconciliation failed. The last approved dataset remains available in the proposed gated design. We are checking the affected order records and committed source position; next update at 04:30 IST. The 06:00 target is at risk.”
-
-Do not claim the gated behavior exists in the current lab. In the lab, Run 2 changed Gold before reconciliation. In a real deployment without a gate, alert consumers that unapproved output may be visible.
-
-### Q39. What happens after an incident is resolved?
-
-Validate data and freshness, notify users, close or update the incident ticket, and produce a root-cause analysis (RCA) proportional to impact. Record:
-
-- Timeline and affected datasets/users.
-- Trigger and underlying cause (not only “Spark failed”).
-- Recovery actions and validation evidence.
-- Prevention: tests, alerts, data contracts, resilience, owner and due date.
-
-For Run 2, the teaching failure was intentional, so it demonstrates recovery mechanics rather than an actual commercial outage. A corresponding real design risk is publication of unapproved data. An action would be implementing and testing the publication gate.
-
-### Q40. What was the biggest challenge you faced?
-
-Use STAR: **Situation → Task → Action → Result**. These are lab-grounded story options; adapt only to work you performed.
-
-| Story | Situation and task | Action | Recorded result |
-|---|---|---|---|
-| Grain protection | Multiple payments and shipments can duplicate a sales line. | Compare direct join with grain-safe Silver logic. | 4 rows / 440.00 vs 1 row / 110.00 for O001. |
-| Recoverable failure | A failed run had written Gold. | Inspect history, audit and committed watermark; rerun pending input. | 330.00 visible after failure; progress committed only on Run 4. |
-| DQ dependency | An order total is invalid and a related line appears valid. | Quarantine target order and dependent item; trace reasons; accept corrected version. | 2 current rejects become 0; sales increase from 330.00 to 440.00. |
-| Replay | Reprocessing the same input risks double counting. | Compare source read count, Bronze insert count and final mart. | Run 4 read 15 and wrote 0; Run 6 final revenue remained 440.00. |
-
-### Q41. What do you do when two stakeholders disagree on revenue?
-
-Document the competing definitions and concrete examples. Identify the accountable business owner; agree which definition is the official measure or whether two distinct measures are required. Record acceptance criteria and naming clearly, implement tests and confirm reconciliation across affected outputs. Never quietly change a KPI.
-
-### Q42. Which improvements would you prioritize and why?
-
-| Priority | Improvement | Reason |
-|---|---|---|
-| 1 | Controlled publication of validated outputs | Prevent consumers seeing unapproved writes. |
-| 2 | Real source connectors, CDC contract and recovery | Meet actual source semantics, including hard-delete requirements where needed. |
-| 3 | Incremental Gold and realistic benchmark | Avoid full rebuilding of hundreds of millions of rows. |
-| 4 | Freshness, volume, quality and cost monitoring | Detect issues early and investigate efficiently. |
-| 5 | Security and governed lifecycle hardening | Controlled permissions, retention and recovery. |
-
-Priorities depend on business risk. The lab is intentionally small. Do not claim these enhancements are already implemented.
-
-### Q43. How do you review a teammate's data pipeline PR?
-
-Check correctness, grain, duplicate/retry behavior, source filters, schema compatibility, quality handling, performance, credentials, logs, test coverage, naming, impact on downstream consumers and recovery. Ask for reproducible evidence rather than approving based only on style. Keep review discussions specific and respectful.
-
-### Q44. How do you test a data pipeline before release?
-
-| Test | Example |
-|---|---|
-| Unit | A validation function handles a missing ID or invalid amount. |
-| Integration | Real Test workspace job writes Delta tables and produces the expected mart. |
-| Regression | The existing three data outcomes remain correct after a change. |
-| Contract | Source columns, types, keys and freshness match the agreement. |
-| Recovery | Inject a failure and verify rerun, watermark and duplicate safety. |
-| Performance | Representative normal/peak inputs, measured runtime/cost and source impact. |
-| UAT | Business owner approves the metric and report result. |
-
-The lab's automated tests and controlled fixture checks are useful, but do not prove large-scale performance or enterprise SLA compliance.
+**Project connection:** `operations.py` functions `reconcile`, `finalize` and `record_failure`; `meta.cdc_watermark`, `meta.load_control`, `governance.pipeline_run_audit`, Delta `DESCRIBE HISTORY`. The release exercise demonstrated writes before finalization; recovery used a fresh rerun. Separate table commits are not a single multi-table transaction.
 
 ---
 
-## Official documentation
+## Q28. How would you avoid publishing incorrect Gold output?
 
-- [D4] [Azure Databricks: monitor job costs and performance](https://learn.microsoft.com/azure/databricks/admin/system-tables/jobs-cost).
-- [D7] [Databricks job repair and failure troubleshooting](https://docs.databricks.com/aws/en/jobs/repair-job-failures).
-- [D8] [Azure Databricks Auto Loader observability](https://learn.microsoft.com/azure/databricks/ingestion/cloud-object-storage/auto-loader/observability).
+A job can write its Gold fact and marts successfully, then fail a quality check. If dashboards immediately read those tables, the business may see incorrect results.
+
+### Proposed controlled publication design
+
+```mermaid
+flowchart TD
+    A["Current approved version V1"] --> B["Consumers read V1"]
+    C["Build candidate version V2"] --> D["Check counts, grain and amounts"]
+    D -->|Fail| E["Block V2; keep V1"]
+    D -->|Pass| F["Update approved publication reference"]
+    F --> G["Consumers read approved V2"]
+```
+
+1. Prepare candidate outputs separately, or maintain a versioned publication model.
+2. Check keys, completeness, quality, freshness and business measures across all related outputs.
+3. Publish the validated version through a controlled consumer-facing reference.
+4. Retain the previous approved version according to the recovery policy.
+5. Ensure failed publication can be resumed safely and its state reconciles with source progress.
+
+Example: The daily sales mart must agree with the sales fact and OBT. If the amount differs, the previous approved data remains accessible with its actual freshness date; the business is informed of the delayed refresh.
+
+A publication reference may point to approved versions or a release manifest. It needs a design that prevents consumers from seeing a mixture of old and new tables; separate SQL table operations do not automatically become atomic.
+
+**Project connection:** `gold.py`, `operations.py` reconciliation and finalize. The supplied Gold writes precede reconciliation without a separate publication gate. Controlled publication is a production enhancement addressing that risk.
+
+---
+
+## Q29. The daily job fails at 04:00; the report is due at 06:00. What do you do?
+
+The reporting deadline is 06:00 IST. A normal complete run is budgeted at 75 minutes, while a peak run is budgeted at 180 minutes.
+
+| Time | Action |
+|---|---|
+| 04:00 | Alert received; on-call engineer opens the failed run |
+| 04:10 | Share initial impact and next update time |
+| 04:30 | Investigate mismatch and select recovery approach |
+| Before 06:00 | Validate and publish if safe; otherwise communicate missed deadline and freshness |
+
+At 04:00, 120 minutes remain. A normal full rerun of 75 minutes can leave 45 minutes for investigation and other delays. If the fix is ready at 04:30, a 75-minute rerun would finish at 05:45, leaving 15 minutes of headroom. On a peak day, a full three-hour rerun is not feasible within the remaining time.
+
+### How to respond
+
+1. Check that the issue is understood: a missed source file, failed Spark job, rejected data or wrong business total are different problems.
+2. Find the affected tables and whether consumers are seeing yesterday's approved data or unapproved data.
+3. Give the incident owner and business consumers an early update.
+4. Fix the cause and choose the smallest safe recovery operation.
+5. Reconcile the recovered result. Do not skip critical checks merely to meet the deadline.
+6. Update the incident ticket with outcome, impact and follow-up actions.
+
+If the deadline cannot be met, report that honestly. The last approved data may still be useful if its date is clearly visible and the business permits stale data.
+
+**Project connection:** Databricks failure/duration notifications, job output, `governance.pipeline_run_audit`, `meta.load_control`, watermark and quarantine. Overnight incidents are handled by the assigned on-call/support owner, not postponed until a day-shift engineer arrives.
+
+---
+
+## Q30. What do you monitor? What are SLA, SLO, freshness and backlog?
+
+### Service expectations
+
+| Term | Simple explanation | EcomSphere example |
+|---|---|---|
+| SLA — Service Level Agreement | Agreed service commitment to consumers | Daily reporting available by 06:00 IST |
+| SLO — Service Level Objective | A measurable target for service reliability | At least 99% of scheduled daily outputs available by 06:00 over a rolling year |
+| Freshness | How recent the approved data is | Is today's expected period available? |
+| Latency | How long data takes to become available | From source cutoff to approved publication |
+| Backlog | Data/work not yet processed | 20 new files waiting for ingestion |
+
+The 99% SLO is an illustrative internal target. For example, 362 on-time outputs out of 365 gives about 99.18%. Normal and peak expected finish times (03:15 and 05:00) are planning targets, not reliability percentages.
+
+### Monitoring table
+
+| What we monitor | Where to check | Why it matters |
+|---|---|---|
+| Job or task failures | Jobs UI and notifications | Detect execution problems |
+| Duration increase | Jobs history, Spark UI | Identify bottlenecks or deadline risk |
+| Source counts, read/written rows | `meta.load_control` | Detect missing or duplicated ingestion |
+| Last committed source time | `meta.cdc_watermark` | Confirm relational processing progress |
+| Waiting files | Auto Loader and stream metrics | Detect a file backlog |
+| Reject counts and reasons | Quarantine and quality audit | Detect source/quality problems |
+| Published date, fact/mart totals | Gold and approved publication record | Protect reporting correctness and freshness |
+| Run status, error | `governance.pipeline_run_audit` | Evidence for investigation |
+| Cost | Job/billing monitoring | Track spending per workload |
+
+```mermaid
+flowchart TD
+    A["Scheduled job"] --> B["Run and task monitoring"]
+    A --> C["Control + audit tables"]
+    A --> D["Data quality + report checks"]
+    B --> E["Alert / investigation"]
+    C --> E
+    D --> E
+    E --> F["Owner resolves or escalates"]
+```
+
+A green job is not enough. A successful job may have processed zero records when new data was expected. Monitoring must include both technical execution and business completeness.
+
+**Project connection:** `resources/jobs.yml` notifications and duration health rule, `operations.py` audits, control and quarantine tables. A production freshness/publication check is added to the monitoring design.
+
+---
+
+## Q31. How does code reach production? What if a bad release passes unit tests?
+
+A data engineer does not normally edit production notebook code directly. The team maintains a Git repository, tests changes, and deploys approved versions.
+
+```mermaid
+flowchart TD
+    A["Ticket / requirement"] --> B["Feature branch + code"]
+    B --> C["Pull request"]
+    C --> D["CI: run automated tests"]
+    D -->|Fail| B
+    D -->|Pass + review| E["Merge to main"]
+    E --> F["Pick exact commit SHA"]
+    F --> G["Bundle deploy to Test"]
+    G --> H["Test job + data reconciliation"]
+    H -->|Fail| I["Fix and revalidate"]
+    H -->|Pass| J["Approval + release gate"]
+    J --> K["Bundle deploy approved version"]
+    K --> L["Monitor production"]
+```
+
+### What the terms mean
+
+| Term | Purpose |
+|---|---|
+| Git branch | Separate workspace for a change |
+| Pull request (PR) | Request to merge changes, with review and test evidence |
+| CI — Continuous Integration | Automatically verify that code changes meet checks |
+| CD — Continuous Delivery/Deployment | Automate the path to deploying tested code; approval can be required |
+| Commit SHA | Unique identifier for the exact Git version |
+| Databricks bundle | Configuration that deploys code and job definitions to a selected environment |
+| Release gate | Condition that prevents an unverified version from being deployed |
+| UAT — User Acceptance Testing | Business owner checks that the output meets the requirement |
+
+### Example — new order-total rule
+
+A unit test may pass for one amount value, but the job could still reject thousands of valid orders because the full calculation does not match the tax or shipping policy.
+
+Therefore:
+
+- Unit tests check isolated logic.
+- Test workspace deployment checks that modules, tables and environment configuration work together.
+- Reconciliation checks actual data counts, amounts and grain.
+- Business acceptance confirms the intended rule.
+
+Release the same commit that passed Test, rather than an untested newer commit. The release record and deployed job tag should identify that commit.
+
+**Project connection:** `.github/workflows/s19-ci.yml`; Session 29 CI/validation/release workflows described in its lesson (`s29-ci.yml`, `s29-validate.yml`, `s29-release.yml`); `tests/`, `databricks.yml`, `resources/jobs.yml`. Validation status `release-validation` marks the selected commit; job tag `release_sha` identifies the deployed version in the release exercise.
+
+---
+
+## Q32. How do you handle a production release, rollback and data correction?
+
+### Example
+
+| Version | Change |
+|---|---|
+| v1 | Correct order amount logic |
+| v2 | Changes discount handling; wrong sales totals appear |
+
+### Release recovery
+
+```mermaid
+flowchart TD
+    A["v2 released"] --> B["Incorrect data detected"]
+    B --> C["Stop affected runs / publication as approved"]
+    C --> D["Check release SHA and affected tables/dates"]
+    D --> E["Verify v1 compatible with current schema"]
+    E --> F["Redeploy v1 or approved hotfix"]
+    F --> G["Recover affected data"]
+    G --> H["Validate counts, amounts and freshness"]
+    H --> I["Resume schedule / approved publication"]
+```
+
+**Code rollback:** Return the application to an earlier approved compatible version.
+
+**Data recovery:** Fix records already written by the bad version. Options include targeted reprocessing, rebuilding affected dates, compensating changes, or restoring a verified Delta version if consistent with the other affected tables.
+
+Do not blindly restore every table or rewind a watermark. You might remove legitimate data processed after the bad release. Review dependencies, approved retention and source recoverability; document exactly what changed. A schema migration may need to be reversed or handled before older code can run safely.
+
+**Project connection:** Git release tags and `release_sha`, bundle deployment, `DESCRIBE HISTORY`, `meta.cdc_watermark`, `operations.py`, reconciliation outputs. The release-management exercise demonstrates redeploying a known version; data correction remains a separate step.
+
+---
+
+## Q33. How do you secure data and credentials across environments?
+
+The principle is **least privilege:** grant only the permissions a person or application needs to perform its work.
+
+```mermaid
+flowchart TD
+    A["GitHub deployment identity"] --> B["Deploy approved code / job"]
+    B --> C["Databricks job execution identity"]
+    C --> D["Unity Catalog authorization"]
+    D --> E["Read permitted sources"]
+    D --> F["Write permitted Bronze / Silver / Gold"]
+    G["Analyst group"] --> H["Read approved Gold only"]
+```
+
+### Three important identities/permissions
+
+| Concept | Meaning |
+|---|---|
+| Authentication | Prove who is connecting |
+| Execution identity (`run_as`) | The identity under which the job runs |
+| Authorization | What that identity is allowed to read, write or manage |
+
+A service principal is an identity for an application rather than an individual engineer. A GitHub deployment identity may be different from the identity running a Databricks job.
+
+### Example access design
+
+| Identity | Allowed responsibility |
+|---|---|
+| Dev engineer | Develop and test in authorized Dev data; no unrestricted production changes |
+| Deployment identity | Deploy approved job/configuration to designated workspace |
+| Pipeline service principal | Read required sources and write designated production objects |
+| Analyst group | Read approved Gold views/tables; not raw customer email/phone |
+| Security/data steward | Review grants, classification and retention according to role |
+
+Separate Dev, Test and Production data, preferably using suitable workspace/catalog boundaries. Use approved secret storage or workload identity; never put client secrets or tokens into Git. Unity Catalog manages data-object privileges such as access to catalogs, schemas and tables. Workspace/job permissions are separate from data grants.
+
+Check privileges and inheritance. Permission to run a job is not the same as direct access to every table; the run identity must hold the required data grants.
+
+**Project connection:** `databricks.yml` targets and deployment settings; Session 27 `run_as` configuration and Unity Catalog permissions; job permissions and environment-specific catalog/prefix. Review actual grants through the authorized administrative process.
+
+---
+
+## Q34. How does your working day start as a data engineer?
+
+An engineer has two main responsibilities: keep existing pipelines healthy and develop planned changes. The production job runs independently of the engineer's day shift.
+
+### EcomSphere working day
+
+| Time (IST) | Activity | Practical output |
+|---|---|---|
+| 02:00–03:15 | Normal scheduled load | Job completes; on-call responds if alerted |
+| By 06:00 | Data must be available | Confirm freshness and reconciled reporting |
+| 09:00–09:20 | Health check and overnight handover | Review alerts, failure status, reject counts and open incidents |
+| 09:30–09:45 | Team stand-up | Progress, today's task, blockers |
+| 09:45–12:30 | Development or defect investigation | SQL analysis, PySpark changes, tests |
+| 13:30–15:00 | Test changed logic | Results and regression evidence |
+| 15:00–16:00 | Collaborate or review PR | Business decisions and review comments |
+| 16:00–17:30 | Approved release, documentation and handover | Release record and updated ticket |
+
+This is an example of a team day, not a fixed schedule every company follows. Change windows, support rotation and team priorities determine actual timing.
+
+### What is checked at 09:00?
+
+- Did the 02:00 job finish successfully?
+- Did the dashboard receive the approved data by 06:00?
+- Do counts, totals and freshness look correct?
+- Are there unresolved alerts or rejected records assigned to the source team?
+- Is any issue blocking today's planned work?
+
+### Who does the engineer interact with?
+
+| Role | Typical collaboration |
+|---|---|
+| Source owner / DBA | Source change contracts, database load, data access |
+| Business analyst / product owner | Metric definitions, priorities, acceptance |
+| BI engineer / analyst | Dashboard measures, reconciliation, consumer impact |
+| QA engineer | Test coverage, expected and actual results |
+| Platform engineer | Compute policy, networking, identities and release foundation |
+| Security / data steward | Access, sensitive data and retention |
+| Tech lead | Design review, risk decisions and technical direction |
+| On-call / support | Incident ownership, escalation and handover |
+
+Small teams may combine multiple roles. The day-shift engineer reviews the overnight handover; assigned support handles urgent overnight incidents.
+
+**Project connection:** Jobs history, audit/control tables, quarantine, GitHub PRs, tests, release evidence and the work-tracking system (Jira or Azure Boards in the scenario).
+
+---
+
+## Q35. What happens during sprint planning, stand-up and retrospective?
+
+Industry teams organize work so that development, defects and urgent incidents have clear ownership.
+
+| Term | What happens | EcomSphere example |
+|---|---|---|
+| Backlog | List of prioritized work waiting to be done | Add fulfilment metric, fix incorrect revenue, improve file processing |
+| Sprint | A planned delivery period, often one or two weeks | Deliver selected Gold changes and monitoring improvements |
+| Sprint planning | Team agrees the goal, selected work, effort and dependencies | Confirm who develops the mart, who validates it, and source dependencies |
+| Ticket | Individual work item with description, owner and acceptance criteria | ECOM-214: add fulfilment completion rate |
+| Stand-up | Short update on progress, next work and blockers | Explain yesterday's progress and what is blocked |
+| Retrospective | Review what worked and improve team processes | Add a regression case after a recurring order issue |
+
+### Example daily stand-up
+
+- **Yesterday:** Added an order total validation and tested the existing cases.
+- **Today:** Validate the corrected order in Test and update the quality audit tests.
+- **Blocker:** Waiting for the source owner to confirm the handling of shipping amounts.
+
+A stand-up is not a lengthy troubleshooting meeting. Discuss detailed debugging with the relevant people afterward. Real teams may use Scrum, Kanban or a different planning model; the aim is shared priorities and accountability.
+
+**Project connection:** Development tickets link to Git changes, pull requests, test results and EcomSphere module ownership.
+
+---
+
+## Q36. A stakeholder asks for a new metric. How do you turn this into real work?
+
+### Business requirement
+
+The fulfilment manager wants to know what percentage of shipped orders have been fully delivered.
+
+For an agreed group of orders shipped on the same day:
+
+- 1,000 eligible shipped orders.
+- 850 fully delivered.
+- Fulfilment completion rate = 850 ÷ 1,000 × 100 = **85%**.
+
+This is a cohort-based measure: a **cohort** is a group defined by a common event/date, here the shipment date assigned to the eligible order.
+
+If an order has several shipments, do not count each shipment as a separate order. Agree what “fully delivered” means, how the order's shipment date is assigned, and how partial deliveries and cancellations are treated.
+
+### Example Jira ticket — ECOM-214
+
+| Field | Example |
+|---|---|
+| Summary | Add daily fulfilment completion rate |
+| Business owner | Fulfilment manager |
+| Data needed | Orders, shipments, shipment status events |
+| Target | `gold.mart_order_fulfillment` |
+| Acceptance criteria | Approved eligible/delivered definition, each order counted once, late delivery updates historical cohort, zero denominator returns agreed result, sales unaffected |
+| Owner | Assigned data engineer |
+| Evidence | Test job, sample calculation, approved UAT and release version |
+
+If no eligible orders exist, a percentage with denominator zero is undefined; agree whether to show null / not applicable rather than silently report zero.
+
+### From requirement to release
+
+```mermaid
+flowchart TD
+    A["Business request"] --> B["Clarify metric and dates"]
+    B --> C["Ticket + acceptance criteria"]
+    C --> D["Identify source, Silver and Gold impact"]
+    D --> E["Develop on feature branch"]
+    E --> F["Unit / integration / regression tests"]
+    F --> G["PR and review"]
+    G --> H["Test deployment + UAT"]
+    H --> I["Approved release"]
+    I --> J["Monitor and close ticket"]
+```
+
+### Acceptance examples
+
+| Scenario | Expected |
+|---|---|
+| 1,000 eligible orders, 850 fully delivered | 85% |
+| Duplicate shipment/event for an order | No duplicate order count |
+| Order fully delivered the next day | Update the correct shipment-date cohort |
+| No eligible orders | Null/not applicable according to contract |
+
+**Project connection:** shipment and order data, Silver fulfilment context, planned `gold.mart_order_fulfillment`, quality rules, `gold.py`, tests and delivery workflows. The complete fulfilment mart is part of the full design; this ticket illustrates how such a feature is delivered.
+
+---
+
+## Q37. How do you collaborate when a source system changes its schema?
+
+Example: the source team plans to replace an order status code with a new set of values.
+
+### Steps
+
+1. Ask the source owner for the new contract, sample records and effective date.
+2. Identify affected ingestion, Silver mapping, facts and reports. **Lineage** shows how data flows between these objects.
+3. Agree how old and new values are represented and whether both formats overlap during the transition.
+4. Implement a compatible change in a development branch and add quality and regression tests.
+5. Deploy to Test, verify both old and new records and get downstream approval.
+6. Coordinate the release date and rollback/recovery procedure.
+
+Do not automatically accept every change just because Bronze can store an extra field. The meaning of the data must stay correct.
+
+**Project connection:** `contracts.py`, `config/schema_contracts.json`, `config/dq_rule_catalog.json`, `silver.py`, Gold status dimension design, dataset lineage and affected reports.
+
+---
+
+## Q38. How do you communicate during a production incident?
+
+A good update explains the business impact, current known state, action, ownership and the time of the next update. It does not invent a completion time.
+
+### Example message at 04:10 IST
+
+> Today's sales refresh is delayed due to a reconciliation failure. The reporting deadline of 06:00 IST may be affected. The team is checking the order-item counts and source processing position. Yesterday’s approved sales report remains available. Today’s refresh has not been approved for publication. The next update will be at 04:30 IST.
+
+This message assumes the team has verified that the last approved version remains available. If new unverified Gold data is visible, state that risk and coordinate the approved restriction or warning instead. State which consumers/reports are affected and who is coordinating recovery.
+
+### Whom to notify?
+
+- On-call or incident owner.
+- Business/reporting owner and affected consumers.
+- Source or platform owner when investigation points to their system.
+- Tech lead where approval or escalation is needed.
+
+Use the incident channel or ticket; keep detailed logs and sensitive payloads out of general messages. After recovery, state what was validated, the available data date and any remaining limitation.
+
+**Project connection:** Jobs failure notifications, `governance.pipeline_run_audit`, load control, Gold reconciliation and incident ticket evidence.
+
+---
+
+## Q39. What happens after an incident is resolved?
+
+The work is not complete when a job becomes green. Confirm the data and prevent the same problem from repeating.
+
+### Root Cause Analysis (RCA)
+
+An RCA explains what happened, why it happened, how it was resolved and what will reduce recurrence.
+
+| RCA field | Example — duplicate sales |
+|---|---|
+| Incident | Daily revenue higher than expected |
+| Impact | Affected sales date and dashboards |
+| Immediate cause | Order item joined to multiple payment and shipment records |
+| Root cause | Join grain was not protected; regression test missing |
+| Recovery | Fix the join; reprocess affected orders; reconcile all reporting outputs |
+| Validation | One row per order item; revenue restored to expected amount |
+| Prevention | Add grain test, amount reconciliation and alert |
+| Owner / due date | Assign corrective work and follow-up date |
+
+### Resolution checklist
+
+1. Verify correctness and freshness.
+2. Notify affected users.
+3. Record timeline, impact and recovery evidence.
+4. Assign preventive actions with owners.
+5. Close or update tickets only after agreed acceptance.
+
+**Project connection:** `silver.py`, `operations.py`, automated regression tests, audit tables and release history. Use data evidence, not only a success status.
+
+---
+
+## Q40. What was the biggest challenge you faced?
+
+Use the **STAR** method to structure a clear answer.
+
+| Part | Meaning |
+|---|---|
+| Situation | What was the business or technical problem? |
+| Task | What had to be achieved? |
+| Action | What steps did you perform? |
+| Result | How did you verify the outcome? |
+
+### Project example — incorrect revenue after joining data
+
+| STAR | Interview explanation |
+|---|---|
+| Situation | An order had two payments and two shipments. A direct join could multiply a 110 sales line into four rows, showing 440. |
+| Task | Preserve exactly one sales fact row per order item. |
+| Action | Investigate the rows, reduce payment and shipment context to one agreed value per order, check uniqueness and reconcile the totals. |
+| Result | One row and 110 correct sales amount instead of four rows and 440. Add a grain regression test to prevent recurrence. |
+
+Other project stories include recovering a failed run without advancing its previous watermark, isolating an invalid order and its dependent item, and proving a replay does not duplicate sales.
+
+Choose a story you actually worked through. If asked about commercial experience, distinguish project practice from employment experience. The interviewer may ask to inspect the code or test behind your answer.
+
+**Project connection:** `silver_order_line`, `silver.py`, `fact_sales_order_item`, `operations.py` and fixture/reconciliation tests.
+
+---
+
+## Q41. What do you do when two stakeholders disagree on revenue?
+
+Example: finance wants revenue from paid orders excluding refunds, while sales wants order value at placement time.
+
+Both can be valid business measures, but they must not be called the same thing without agreement.
+
+1. Write the two definitions with concrete examples.
+2. Identify the accountable business owner and agree the correct reporting metric(s).
+3. Define date, order status, refund, tax, discount and currency treatment.
+4. Decide whether there should be separate clearly named measures.
+5. Implement the change in the canonical model; add tests and get business approval.
+6. Validate downstream facts, OBTs and marts against the approved definitions.
+
+**Project connection:** `gold.fact_sales_order_item`, `gold.ecommerce_sales_obt`, `mart_daily_sales`, `gold.py` and reconciliation logic.
+
+---
+
+## Q42. Which improvements would you prioritize and why?
+
+Prioritize production risk and business impact rather than selecting tools because they are new.
+
+| Priority | Improvement | Business reason |
+|---|---|---|
+| 1 | Controlled publication | Prevent dashboards reading incorrect candidates |
+| 2 | Reliable CDC contract, including delete/history requirements | Prevent missed changes and support safe replay |
+| 3 | Incremental Gold strategy and load benchmark | Avoid rebuilding hundreds of millions of rows daily |
+| 4 | Freshness, quality, duration and cost alerts | Detect problems before users report them |
+| 5 | Governance, retention and recovery hardening | Reduce access risks and protect required history |
+
+These are improvement areas in the EcomSphere design. Depending on actual production risks, security or source reliability may become the highest priority; do not claim any of these enhancements have already been proved at scale.
+
+**Project connection:** Gold publication and reconciliation, ingestion adapter, control tables, release and monitoring configuration, Unity Catalog.
+
+---
+
+## Q43. How do you review a teammate's data pipeline pull request?
+
+A pull request review is not only about Python formatting. The engineer must identify whether the change could produce wrong data or break a production load.
+
+### Example checklist — changing the sales join
+
+| Check | Question |
+|---|---|
+| Business logic | Does the change follow the agreed rule? |
+| Grain | Can multiple payments or shipments duplicate an item? |
+| Incremental processing | Does it work for updated data as well as new data? |
+| Replay | Can a retry duplicate revenue? |
+| Schema | Will old and new records remain compatible? |
+| Quality and tests | Are valid, invalid and boundary cases covered? |
+| Performance | Could it cause a full historical scan or unnecessary shuffle? |
+| Security and logs | Are credentials or raw personal data exposed? |
+| Recovery | What if the new code fails after a write? |
+
+Ask for small input/output examples, relevant test runs and reconciliation evidence. If a defect is found, comment on the affected line or test and request a change. Approve when the team's quality and review requirements are met.
+
+**Project connection:** GitHub PR, `tests/test_fixtures.py`, `tests/test_reconciliation.py`, `tests/test_orchestration.py`, `tests/test_runtime.py`, `silver.py`, `gold.py`.
+
+---
+
+## Q44. How do you test a data pipeline before release?
+
+Different tests answer different questions.
+
+| Test type | What it proves | EcomSphere example |
+|---|---|---|
+| Unit | An isolated rule/function behaves correctly | Given a missing key or invalid total, return the expected failure |
+| Contract | Data shape and semantics match agreed source requirements | Verify keys, columns, types and required input |
+| Integration | Several components work together | Run the full Test job and check resulting Delta tables |
+| Regression | Existing correct behavior remains correct | Verify sales grain, all expected outcomes and previous bugs |
+| Recovery | Processing can resume safely after failure | Inject a failure and verify progress, duplicates and recovered total |
+| Performance | Representative load can meet the target | Measure normal 9.82 GB and peak 49.10 GB scenarios and source impact |
+| UAT | Business owner accepts the outcome | Check new fulfilment rate matches its approved definition |
+
+```mermaid
+flowchart LR
+    A["Code change"] --> B["Unit + contract checks"]
+    B --> C["Test job: integration"]
+    C --> D["Regression + recovery"]
+    D --> E["Performance when needed"]
+    E --> F["Business acceptance / release approval"]
+```
+
+For an integration test, a successful job is necessary but not sufficient. Confirm the actual rows, keys, amounts and expected rejects. A small automated test suite cannot establish that the production workload meets its SLA.
+
+**Project connection:** Automated tests in `tests/`, CI workflow; Session 29 Test validation, `operations.py` reconciliation, release-validation commit status and job release SHA.
+
+---
+
+## Practical industry preparation
+
+1. **Daily health check:** Explain which job, control tables and reporting checks you would inspect after the scheduled load.
+2. **Incident simulation:** For the 04:00 failed run, write a short incident update, choose the recovery method, and draft a preventive action.
+3. **Feature delivery:** For ECOM-214, write three acceptance tests and explain the journey from business request to approved release.
+4. **Mock interview:** In two minutes, explain one genuine challenge using STAR and identify the code or data that supports your answer.
+
+## Technical references
+
+- [Databricks repair job failures](https://docs.databricks.com/aws/en/jobs/repair-job-failures)
+- [Azure Databricks job cost and performance monitoring](https://learn.microsoft.com/azure/databricks/admin/system-tables/jobs-cost)
+- [Auto Loader observability](https://learn.microsoft.com/azure/databricks/ingestion/cloud-object-storage/auto-loader/observability)
