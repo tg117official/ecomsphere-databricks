@@ -1,263 +1,519 @@
 # Session 30 — Project, Scale and Performance
 
-**EcomSphere interview preparation · 60 minutes**
+**EcomSphere | Data engineering interviews | 60 minutes**
 
-> [!IMPORTANT]
-> This is a training project. Lab results are real. Production volumes, compute and service targets are planning estimates. Claim only work you did yourself.
+> **About this case study:** EcomSphere is an educational project presented as a realistic industry data platform. Its production architecture, volumes, compute, storage, timings and team processes are agreed teaching assumptions, not measured commercial results. The repository implements a smaller working slice of this design. Use the production scenario to learn and justify decisions; describe only the work you actually performed when asked about personal experience.
 
-For each technical answer, give the **decision, reason, evidence and limitation**.
+## Learning path
 
-## Session flow
-
-| Time | Topic | Questions |
-|---|---|---|
-| 0–8 min | Project facts | — |
-| 8–28 min | Project and data volume | Q1–Q5 |
-| 28–45 min | Compute, run time and peak days | Q6–Q8 |
-| 45–60 min | Debugging, optimization and cost | Q9–Q12 |
-
-## Know your project facts
-
-### Profile A — What was implemented and observed in the lab
-
-| Area | Recorded lab implementation |
+| Time | Main questions |
 |---|---|
-| Sources | Six simulated relational Delta datasets: customer, orders, order_item, product_variant, payment, shipment; one JSON order_event_log feed. |
-| Source connectivity | Local Databricks-managed source tables and a volume. No live Azure SQL or real ADLS source integration was demonstrated by these fixture runs. |
-| Ingestion | Query-based timestamp CDC simulation, 30-minute overlap, insert-only Bronze merge, Auto Loader with a checkpoint. |
-| Business outputs | Silver trusted customer, order-line and event tables; quality audit; customer SCD2 dimension, sales fact, OBT and daily sales mart. |
-| Control | Configuration, watermark, load control, quarantine and pipeline run audit. |
-| Compute | Serverless notebook job tasks in the training lab. No benchmark with a 4–8-worker classic cluster. |
-| Delivery | Separate Test and release targets in an isolated lab workspace; 14 application tests; v1 validated and released. The S29 CI workflow was configured but no PR triggered it in this rehearsal repository. |
-| Schedule | Paused; the six fixture runs were started using explicit batches. |
-| Final report | 4 sales lines, 4 orders, 440.00 revenue, average 110.00; 2 customers, 3 dimension versions; 3 events; 0 current rejects. |
-| Recovery evidence | Run 4 read 15 relational rows and inserted 0 new Bronze rows; Run 6 read 1 and inserted 0. |
+| 0–15 min | Q1, Q3, Q4 — project, sources and workload |
+| 15–30 min | Q5, Q6 — storage and compute |
+| 30–45 min | Q7, Q8 — schedule and peak load |
+| 45–60 min | Q9, Q10 — troubleshooting and optimization |
 
-**Recorded six runs**
+Q2, Q11 and Q12 are additional interview practice. All 12 questions are included and can be read independently.
 
-| Run | Fixture batch | Recorded outcome | Gold revenue after run | Last committed batch |
-|---:|---:|---|---:|---:|
-| 1 | 1 | Success | 220.00 | 1 |
-| 2 | 2 | Reconciliation failed deliberately | 330.00 | 1 |
-| 3 | 3 | Setup refused unfinished Batch 2 | 330.00 | 1 |
-| 4 | 2 | Success on a fresh rerun; 2 current rejects | 330.00 | 2 |
-| 5 | 3 | Success; order corrected | 440.00 | 3 |
-| 6 | 3 | Success; duplicate replay did not inflate sales | 440.00 | 3 |
+**Where to look in the repository:** File paths below refer to the application snapshot in `s28-release-management-rollback/code/` unless otherwise stated. Session 29 documents the later release exercise. Table names use logical schemas such as `meta` and `gold`; the deployed schema names include your environment prefix.
 
-The recorded run durations were about 9, 10, 1.5, 9, 9 and 9 minutes respectively. They reflect this small serverless rehearsal, including orchestration overhead. They are not throughput benchmarks for the proposed production workload.
+---
 
-The release is identified by the job's `release_sha` tag and GitHub commit status `release-validation`.
+## Q1. Can you explain your project in two minutes?
 
-### Profile B — A consistent proposed production design
+### Interview answer
 
-**Full architecture:** 12 relational tables from an OLTP database such as Azure SQL and 3 JSON feeds in ADLS Gen2. Bronze has 15 source-aligned tables; Silver has 6 conformed business tables plus a quality audit table; Gold has 7 dimensions, 4 facts, 1 OBT and 7 summary marts. Supporting control, quarantine and governance tables are separate. These are the full schema-guide counts, not the deployed lab counts.
+EcomSphere is an e-commerce data platform built using Azure and Databricks. It brings together orders, payments, shipments, customer details, product information, stock levels and customer feedback.
+
+The purpose is to provide reliable data for business teams to make decisions. Instead of querying the application database directly, data is collected, cleaned and organized into analytical tables.
+
+### How the project works
 
 ```mermaid
-flowchart LR
-    R["Azure SQL: 12 source tables"] --> C["Timestamp CDC / JDBC"]
-    F["ADLS: 3 JSON feeds"] --> A["Auto Loader"]
-    C --> B["Bronze: 15 raw tables"]
-    A --> B
-    B --> Q{"Quality and latest version"}
-    Q -->|Trusted| S["Silver: 6 business + 1 audit"]
-    Q -->|Rejected| X["Quarantine"]
-    S --> G["Gold: 7 dimensions + 4 facts"]
-    G --> O["OBT"]
-    G --> M["7 marts"]
-    M --> P["Controlled publication"]
+flowchart TD
+    A["Azure SQL: 12 business tables"] --> B["Relational ingestion: JDBC + CDC"]
+    C["ADLS Gen2: 3 JSON feeds"] --> D["File ingestion: Auto Loader"]
+    B --> E["Bronze: 15 source-aligned tables"]
+    D --> E
+    E --> F["Quality checks and transformations"]
+    F -->|Valid data| G["Silver: trusted business entities"]
+    F -->|Invalid data| H["Quarantine: record + failure reason"]
+    G --> I["Gold: star schema"]
+    I --> J["One Big Table and summary marts"]
+    J --> K["Reconcile and publish approved data"]
+    K --> L["Business dashboards and analysis"]
 ```
 
-The proposed publication gate is an improvement beyond the lab, where individual Gold writes can become visible before finalization.
+| Layer | Main responsibility | Full project design |
+|---|---|---|
+| Bronze | Preserve source records and their history | 15 tables |
+| Silver | Validate, clean and integrate business data | 6 business tables + 1 quality audit |
+| Gold | Prepare data for reporting | 7 dimensions, 4 facts, 1 One Big Table (OBT), 7 marts |
+| Support | Track progress, quality, failures and access | Meta, Quarantine, Governance |
 
-### Production assumptions — one source of truth
+- **CDC (Change Data Capture):** Find new or changed source records instead of loading an entire relational table every day.
+- **OBT (One Big Table):** A wide analytical table that combines related fact and dimension attributes for convenient reporting.
+- **Mart:** A reporting table designed for a particular business question, such as daily sales.
 
-| Metric | Normal day | Peak sale scenario (5×) |
-|---|---:|---:|
-| New orders | 500,000 | 2.5 million |
-| New order lines | 1.25 million | 6.25 million |
-| Input observations (new or changed rows/events) | 12.03 million | 60.15 million |
-| Fresh raw logical input | 9.82 GB (~10 GB) | 49.10 GB (~50 GB) |
-| Schedule | 02:00 IST daily | 02:00 IST daily |
-| Planned runtime | 75 minutes | Up to 180 minutes |
-| Planned completion | 03:15 | 05:00 |
-| Data availability target | 06:00 IST | 06:00 IST |
-| Time left after planned finish | 165 minutes | 60 minutes |
-| Classic job cluster proposal | 1 driver, 4–8 workers | 1 driver, 4–16 workers |
-| Example per node | 8 vCPU, 32 GiB RAM | Same node size |
+### Business value
 
-Peak numbers are a stress-test assumption that every source scales 5×, not a forecast of actual sale-day traffic. Runtime and compute settings are starting targets for benchmarking, not guarantees. No production SLA, inventory size, cloud invoice or measured performance is claimed.
+- Sales analysts compare revenue by product and date.
+- Operations teams monitor delayed shipments and stock availability.
+- Marketing teams study customer activity and reviews.
+- Data engineers can investigate a wrong number by tracing it back to the original source.
 
-**Units:** MB, GB and TB below use decimal units (1 TB = 1,000 GB). RAM uses GiB, the unit in the Azure VM size documentation. Clock times in the design are IST; control timestamps should be stored consistently in UTC.
+**Project connection:** `resources/jobs.yml` describes the pipeline tasks; `notebooks/ecomsphere/ingestion.py`, `silver.py` and `gold.py` implement the core stages. The full design is described in the EcomSphere schema guide.
 
-#### Where the 12.03 million records and 9.82 GB come from
+---
 
-| Source or source group | Input observations/day | Raw payload/day |
+## Q2. What was your role and what did you personally contribute?
+
+### Interview answer
+
+A data engineer on EcomSphere is responsible for bringing data from sources, preparing trusted business tables, maintaining automated jobs, and making sure the data is correct and available on time.
+
+### What this role includes
+
+| Responsibility | Example in EcomSphere |
+|---|---|
+| Source ingestion | Implement incremental extraction of orders and file ingestion of events |
+| Data quality | Validate order totals and detect missing customer or product references |
+| Data modeling | Build sales facts at order-item level and maintain customer history |
+| Automation | Configure job dependencies, retry rules and scheduling |
+| Delivery | Test changes, review pull requests and deploy approved versions |
+| Support | Investigate failed runs, reconcile data and communicate delays |
+
+When answering about **your contribution**, choose two or three tasks you actually implemented or tested. Explain the problem, your action and the result. If the interviewer asks about teamwork, explain the role you performed and how you would work with other people in the production scenario. Do not invent an employer, client or years of experience.
+
+**Project connection:** The ingestion, Silver and Gold modules, automated tests in `tests/`, and Jobs configuration are the places where these responsibilities turn into working code.
+
+---
+
+## Q3. What are your source systems, and why use different ingestion techniques?
+
+EcomSphere has two types of sources.
+
+| Source | Business data | Extraction method |
+|---|---|---|
+| Azure SQL database | brand, category, warehouse, customer, customer_address, product, product_variant, inventory_level, orders, order_item, payment, shipment | JDBC with timestamp-based incremental extraction |
+| Azure Data Lake Storage (ADLS Gen2) | product catalog, customer reviews, order event logs | Auto Loader for incoming JSON files |
+
+### Why two methods?
+
+**Relational data — Azure SQL**
+
+1. Customers place orders through the e-commerce application.
+2. The application inserts or updates records in the database.
+3. Databricks uses JDBC (Java Database Connectivity) to read records whose source update timestamp falls within the required window.
+4. The original values and load information are stored in Bronze.
+
+**File data — ADLS Gen2**
+
+1. Partner and application systems send JSON files to the data lake.
+2. Auto Loader discovers new files.
+3. It remembers processed files using a **checkpoint**, a durable record of processing progress.
+4. The raw data and file name are retained in Bronze.
+
+Both routes run as part of a scheduled pipeline at 02:00 IST. A file does not need to trigger the full pipeline as soon as it arrives.
+
+**Why not run reports on Azure SQL?** OLTP (Online Transaction Processing) systems handle application transactions, such as placing an order. OLAP (Online Analytical Processing) systems handle large reporting queries. Separating these workloads helps protect the customer-facing application.
+
+**Project connection:** `meta.pipeline_config`, `contracts.py`, `ingestion.py`. The application demonstrates the extraction logic on source Delta tables and the event-feed adapter; the production SQL and ADLS connectors follow the same control model.
+
+---
+
+## Q4. What data volumes do you handle?
+
+### Normal-day workload
+
+| Source or group | New or changed records per day | Raw data per day |
 |---|---:|---:|
 | orders | 1,500,000 | 750 MB |
 | order_item | 1,500,000 | 525 MB |
 | payment | 750,000 | 300 MB |
 | shipment | 1,250,000 | 500 MB |
 | inventory_level | 2,000,000 | 400 MB |
-| Other 7 OLTP tables | 180,000 | 70 MB |
-| **Relational subtotal (12 tables)** | **7,180,000** | **2,545 MB** |
-| order event log (JSON) | 4,000,000 | 4,800 MB |
-| product catalog (JSON) | 800,000 | 2,400 MB |
-| customer review (JSON) | 50,000 | 75 MB |
-| **File subtotal (3 feeds)** | **4,850,000** | **7,275 MB** |
-| **Total** | **12,030,000** | **9,820 MB** |
+| Other seven relational tables | 180,000 | 70 MB |
+| **Relational subtotal** | **7,180,000** | **2,545 MB** |
+| Order event JSON | 4,000,000 | 4,800 MB |
+| Product catalog JSON | 800,000 | 2,400 MB |
+| Customer review JSON | 50,000 | 75 MB |
+| **JSON subtotal** | **4,850,000** | **7,275 MB** |
+| **Daily total** | **12,030,000** | **9,820 MB (9.82 GB)** |
 
-An observation is one input record considered for the fresh daily load; it is not necessarily a newly created business entity. The 1.5 million order observations are 500,000 newly created orders plus approximately 1 million existing orders changed since the previous extraction. The 1.5 million order-item observations consist of 1.25 million new items plus 250,000 changed items. Additional reads from an overlap or retry are measured separately. Query-based CDC may observe only the latest state of a row that changed multiple times between extractions.
+These are fresh input observations, meaning records considered for the daily extraction, not necessarily newly created business entities. Overlap reads and retries are tracked separately.
 
-#### Annual growth and history — calculate, don't guess
+### Why 1.5 million order records for only 500,000 new orders?
 
-| Measure | Calculation | Normal-day estimate |
-|---|---|---:|
-| Raw input observations per year | 12.03m × 365 | 4.391 billion |
-| Raw input bytes per year | 9.82 GB × 365 | 3.584 TB |
-| Two-year raw-input equivalent | 9.82 GB × 730 | 7.169 TB |
-| New sales fact candidates per year | 1.25m × 365 | 456.25 million |
-| Two-year new item candidates | 1.25m × 730 | 912.5 million |
+An existing order can change after it is placed, for example when its payment or delivery status changes.
 
-This is a normal-day extrapolation, excluding peak days. The fact numbers are candidates before cancellations, deletes, rejects or other business eligibility. An initial historical extract is **not** necessarily the same size as accumulated CDC observations. The source must actually retain the requested history.
+| Source records selected today | Count |
+|---|---:|
+| New orders | 500,000 |
+| Existing orders updated today | 1,000,000 |
+| **Total order observations** | **1,500,000** |
 
-**Example storage budget (illustrative only):**
+Similarly, 1.25 million new order items and 250,000 changed order items make 1.5 million order-item observations. Do not call all these observations new orders or new sales.
 
-| Component | Assumption | Estimated retained size |
-|---|---|---:|
-| Raw landing | 90 days × 9.82 GB/day, assuming all raw input is staged uncompressed | 0.884 TB |
-| Bronze | 365 days × 9.82 GB/day × 50% stored-size factor | 1.792 TB |
-| Silver order lines | 912.5m × 250 compressed bytes/row | 0.228 TB |
-| Gold sales fact | 912.5m × 200 compressed bytes/row | 0.183 TB |
-| Gold sales OBT | 912.5m × 400 compressed bytes/row | 0.365 TB |
-| **Subtotal for these five components** | Before other tables and versions | **3.452 TB** |
+### Average record size and peak volume
 
-This is not an all-in storage forecast. Dimensions, other facts, marts, inventory snapshots, file formats, logs, checkpoints, Delta history, intermediate files and retention may change it substantially. Treat 50% compression and per-row sizes as assumptions to validate with representative files. An extra 30% headroom on the listed subtotal would make it about 4.49 TB, still excluding unmodeled components. A durable replay/archive policy must preserve whatever history is required; a two-year analytical retention policy does not imply two years of Bronze retention. Confirm retention with business, security and recovery owners before deleting anything.
+10 GB is an approximate figure for the fresh raw payload. JSON event and catalog records are often larger than narrow relational records, which explains why JSON represents more bytes despite fewer records.
 
-> The earlier “2 TB per year across all layers” estimate is not defensible without measurements. Approximately 1.8 TB is the illustrative annual Bronze size at 50% of raw bytes, before other layers.
+```mermaid
+flowchart LR
+    A["Daily RDBMS: 7.18m records / 2.545 GB"] --> C["Total: 12.03m / 9.82 GB"]
+    B["Daily JSON: 4.85m records / 7.275 GB"] --> C
+    C --> D["Peak test: 5x = 60.15m / 49.10 GB"]
+```
 
----
+**Project connection:** `meta.load_control` contains `records_read`, `records_written`, extraction boundaries and dataset names. These counts help compare expected and actual ingestion. File lineage in Bronze and streaming progress help monitor JSON intake.
 
-## A. Project, business requirements and scale
-
-### Q1. Can you explain your project in two minutes?
-
-**Answer:** EcomSphere is an e-commerce lakehouse designed to provide trusted sales, fulfilment, inventory and customer reporting. The full design combines relational data and JSON feeds. Bronze retains source observations, Silver applies quality checks and resolves current trusted records, and Gold creates dimensional models, a wide sales table and summary marts.
-
-In my training implementation, I exercised the six relational datasets and event feed, incremental ingestion, quality rules, customer history, orchestration, CI/CD and production-failure scenarios using Databricks. I can demonstrate the real six-run results. The full production design is sized using the separate estimates in Profile B.
-
-### Q2. What was your role and what did you personally contribute?
-
-Choose only the work you actually completed: for example, defining source keys, implementing an ingestion task, writing quality checks, testing recovery, configuring job dependencies or preparing the release workflow. Explain one implementation and one result in detail.
-
-**Follow-up:** If the interviewer asks about your team, distinguish individual training work from real collaborative experience. A hypothetical team structure cannot be described as an employer or client project.
-
-### Q3. What are your source systems, and why use different ingestion techniques?
-
-| Proposed source | Contents | Method |
-|---|---|---|
-| Azure SQL / OLTP (12) | brand, category, warehouse, customer, customer_address, product, product_variant, inventory_level, orders, order_item, payment, shipment | Filtered JDBC extraction of observed changes, or log-based CDC where required |
-| ADLS Gen2 / JSON (3) | product catalog, customer reviews, order event logs | Auto Loader with durable schema tracking and checkpoints |
-
-**OLTP** processes day-to-day business transactions. **OLAP** supports analytical queries and aggregations. Reading analytics directly from the transactional database can burden operational workloads.
-
-In the lab these sources are simulated by Delta tables and a managed volume.
-
-### Q4. What data volumes do you handle?
-
-The proposed design processes approximately 12.03 million input observations (9.82 GB raw) on a normal day. It expects 500,000 new orders and 1.25 million new items. It is tested conceptually against a 5× peak scenario of 60.15 million observations and 49.10 GB. The fixture runs are much smaller; do not present the estimates as measured volumes.
-
-**Follow-up:** Why do order observations exceed new orders? Existing order records can also update. The daily source extract can include old business keys with newer values.
-
-### Q5. How much data is stored and how far back do you load?
-
-Use the annual and retained-storage calculations in Profile B. A two-year historical requirement means we need to establish source availability, business retention and replay requirements. A normal-day raw-input equivalent is about 7.17 TB; it is not proof that the initial extract is exactly 7.17 TB. Size the actual backfill from source counts and representative extracts.
-
-**Follow-up:** Business ownership matters. The business must define whether cancelled, refunded or deleted orders are represented in the sales fact, rather than the engineer simply treating every new source row as revenue.
+**Follow-up:** Why can records read exceed records written? A replay or CDC overlap may read the same source record again. Duplicate-safe ingestion can avoid inserting another copy of the same version.
 
 ---
 
-## B. Resources, Spark and performance
+## Q5. How much data is stored and how far back do you load?
 
-### Q6. What compute would you choose, and why?
+The business wants **two years of analytical history**. Older data may be moved to an archive according to the agreed retention policy.
 
-The observed lab used serverless job notebooks. In the proposed Azure production design, I would benchmark classic job compute as one candidate: one driver and 4–8 autoscaling workers, each with 8 vCPU and 32 GiB (for example, Standard_D8ds_v5 if available in the chosen region [D1]).
+### Step 1 — Estimate how much raw data arrives
 
-| Scenario | Worker capacity | Total capacity including driver |
+All storage sizes use decimal units: 1 TB = 1,000 GB.
+
+| Period | Calculation | Raw input equivalent |
+|---|---|---:|
+| One day | 9.82 GB | 9.82 GB |
+| One year | 9.82 × 365 | 3.584 TB |
+| Two years | 9.82 × 730 | 7.169 TB |
+
+This is the accumulated daily input, not necessarily the exact size of an initial historical database extract. The database may store current states instead of every past update.
+
+At 1.25 million new order items a day, there can be up to 456.25 million new sales fact candidates in one year and 912.5 million in two years, before exclusions for invalid or ineligible records.
+
+### Step 2 — Decide how much history each layer needs
+
+| Storage area | Retention and sizing basis | Estimated size |
+|---|---|---:|
+| Raw staging | 90 days of all inputs (assume secure export staging for SQL) | 0.884 TB |
+| Online Bronze | 365 days, at 50% of raw input size | 1.792 TB |
+| Older Bronze archive | Previous 365 days, same estimated stored-size factor | 1.792 TB |
+| Silver order lines | Two-year candidate count × 250 stored bytes | 0.228 TB |
+| Gold sales fact | Two-year candidate count × 200 stored bytes | 0.183 TB |
+| Gold sales OBT | Two-year candidate count × 400 stored bytes | 0.365 TB |
+| Other Silver and Gold tables, marts, quarantine and control data | Initial planning allowance; includes inventory, events, reviews and dimensions | 0.900 TB |
+| **Estimated data subtotal** | | **6.144 TB** |
+| **30% working headroom** | Extra space for Delta versions, intermediate work and growth | **1.843 TB** |
+| **Initial capacity budget** | | **About 8 TB** |
+
+The earlier five-component subtotal of 3.452 TB did not include the older archive, other tables or working space. The broader budget above adds those allowances. Compression, bytes per row, other-table allowance and headroom are planning inputs, not measured storage. Separate disaster-recovery copies and cloud replication are outside this estimate. Recheck the budget using actual table sizes and retention before committing to capacity.
+
+### Step 3 — Understand why each layer consumes storage
+
+```mermaid
+flowchart TD
+    A["Daily raw input: 9.82 GB"] --> B["Raw staging: 90 days"]
+    B --> C["Bronze: online 365 days"]
+    C --> D["Older archive: previous 365 days"]
+    C --> E["Silver: trusted data"]
+    E --> F["Gold: facts, dimensions, OBT, marts"]
+    E --> G["Quarantine and audit"]
+```
+
+Even when data is compressed, maintaining several copies at different grains, history and Delta versions requires storage. A retention policy must protect required replay and time travel before old files are removed.
+
+**Project connection:** Gold tables are built in `gold.py`; the support metadata and table layouts are defined in `contracts.py` and `setup.py`. Storage and retention are governed centrally in the production design.
+
+---
+
+## Q6. What compute would you choose, and why?
+
+For EcomSphere, start with a classic Databricks job compute configuration sized to the expected join and merge work. Measure it against representative normal and peak inputs before treating it as a production benchmark.
+
+| Setting | Proposed normal setting |
+|---|---|
+| VM type | Azure Standard_D8ds_v5 or an equivalent available SKU |
+| Per node | 8 vCPU, 32 GiB RAM |
+| Driver | 1 |
+| Workers | Autoscale from 4 to 8 |
+| Peak test worker range | 4 to 16 |
+
+### What does a cluster actually do?
+
+```mermaid
+flowchart TD
+    A["Driver: creates Spark execution plan"] --> B["Worker 1: executor tasks"]
+    A --> C["Worker 2: executor tasks"]
+    A --> D["Worker 3: executor tasks"]
+    A --> E["Worker 4 and more: executor tasks"]
+    B --> F["Distributed read / join / write"]
+    C --> F
+    D --> F
+    E --> F
+    F --> G["Delta tables"]
+```
+
+- **Driver:** Coordinates the Spark job and schedules tasks; it should not hold all the data.
+- **Worker:** A machine that runs the distributed work.
+- **Executor:** A process on a worker that processes tasks and may cache data.
+- **Partition:** A portion of the data that Spark can process independently.
+- **Autoscaling:** Adds or removes workers within the configured limits as demand changes.
+
+### How much compute is this?
+
+| Configuration | Workers only | Driver + workers |
 |---|---|---|
-| Normal minimum, 4 workers | 32 vCPU, 128 GiB | 40 vCPU, 160 GiB |
-| Normal maximum, 8 workers | 64 vCPU, 256 GiB | 72 vCPU, 288 GiB |
-| Peak maximum, 16 workers | 128 vCPU, 512 GiB | 136 vCPU, 544 GiB |
+| 4 workers | 32 vCPU / 128 GiB | 40 vCPU / 160 GiB |
+| 8 workers | 64 vCPU / 256 GiB | 72 vCPU / 288 GiB |
+| 16 workers | 128 vCPU / 512 GiB | 136 vCPU / 544 GiB |
 
-A driver coordinates the work. Workers run distributed Spark tasks. These capacities are nominal VM capacities; Spark executors have less usable memory because the runtime and OS need resources too.
+These are VM capacities; some memory is reserved for the OS and Spark runtime.
 
-Choose job compute or serverless based on workload, network/source compatibility, permissions, startup overhead, control and measured cost. Do not use a fixed worker-count claim for serverless. Benchmark Photon with and without it. It may improve execution time but cost savings depend on the workload and pricing.
+### Why not choose only by the daily 9.82 GB input?
 
-### Q7. How long does the pipeline take?
+- Bronze ingestion reads new or changed records.
+- Silver joins orders with items, payments and shipments and validates their relationships.
+- Gold resolves history and updates affected sales rows and reporting dates.
+- These operations may read retained data and shuffle records between workers. A large historical scan is different from reading just today's files.
 
-The proposed 75-minute normal-day critical path is a budget, with parallel ingestion routes counted once. It does not add two parallel tasks together.
+### How do we validate the choice?
 
-| Stage | Normal target | Peak budget |
+Run equivalent data on different node counts. Compare runtime, CPU use, memory/spill, Spark task distribution, correctness, source load and actual cost. More workers are useful when work can be divided across them. If the source database is the bottleneck, more workers may not help.
+
+**Project connection:** `resources/jobs.yml` defines the application job. Classic compute is the proposed production sizing model; the supplied notebook job uses serverless tasks. Serverless manages compute for you, so a fixed worker count does not describe its allocation. Use Jobs and Spark UI metrics to compare execution.
+
+---
+
+## Q7. How long does the pipeline take?
+
+The pipeline is scheduled daily at **02:00 IST**. The planned normal run takes 75 minutes and the peak-day budget is 180 minutes. Business reporting must be available by **06:00 IST**.
+
+| Stage | Normal day | Peak day |
 |---|---:|---:|
-| Startup and setup | 5 min | 5 min |
-| Ingestion (longer parallel branch) | 15 min | 35 min |
-| Silver and DQ | 25 min | 60 min |
-| Gold | 25 min | 70 min |
+| Setup and startup | 5 min | 5 min |
+| Ingestion (longer parallel route) | 15 min | 35 min |
+| Silver and quality | 25 min | 60 min |
+| Gold modeling | 25 min | 70 min |
 | Reconciliation, finalize and publication | 5 min | 10 min |
 | **Total** | **75 min** | **180 min** |
 
-At 02:00, 75 minutes ends at 03:15; a full rerun takes another 75 minutes, leaving 90 minutes for investigation and other delay before 06:00. A 180-minute peak run ends at 05:00, leaving 60 minutes, not enough for another full three-hour run.
+```mermaid
+flowchart TD
+    A["02:00 Start"]
+    A --> B["Setup: 5 min"]
+    B --> C["Relational ingestion"]
+    B --> D["File ingestion"]
+    C --> E["Both complete: 02:20"]
+    D --> E
+    E --> F["Silver + DQ: until 02:45"]
+    F --> G["Gold: until 03:10"]
+    G --> H["Reconcile + publish: until 03:15"]
+    H --> I["03:15 to 06:00: 165 min remaining"]
+```
 
-Why can 10 GB require 75 minutes? The cost of a load includes extraction, setup, joins, data-quality reconciliation and merging against large retained tables, not just reading today's bytes.
+The 15-minute ingestion allowance is the longer of the two parallel routes, including its coordination. If one takes 10 minutes and the other 15 minutes, their parallel elapsed time is about 15 minutes, not 25.
 
-### Q8. What happens on a sale day?
+| Scenario | Planned finish | Time remaining until deadline |
+|---|---|---:|
+| Normal run | 03:15 | 165 min |
+| Peak run | 05:00 | 60 min |
 
-Test the 5× inputs before the period. Try the proposed 4–16 worker range and check whether smaller changes in layout, join strategy or source extraction improve the bottleneck. The goal is completion by 05:00, leaving one hour before the 06:00 target.
+On a normal day, repeating the whole 75-minute run can still leave 90 minutes for other delay. On a peak day, repeating a three-hour job cannot meet the deadline. Safe recovery from the affected stage becomes important.
 
-If a source database can support only a limited number of concurrent connections, extra workers cannot safely exceed that limit. Load testing, source-owner approval, alert thresholds and a recovery plan are required.
-
-### Q9. A normal-day job takes three hours instead of 75 minutes. How do you debug it?
-
-1. Check job and task durations against recent successful runs; identify the longest task.
-2. Compare input observations, file counts, data freshness and configuration changes in load control.
-3. Inspect the Spark UI/query profile: stage time, task distribution, shuffle size, spill, CPU and memory.
-4. Inspect the execution plan for missing filters, large joins, skew or inefficient scans.
-5. Identify the constraint (source, driver, executor, disk, network, storage or query plan).
-6. Change one thing, run equivalent inputs, then compare duration, correctness and cost. [D2]
-
-**Follow-up:** If one task is doing much more work than others, adding many workers may only increase idle capacity.
-
-### Q10. How do you optimize large Delta tables and Spark joins?
-
-| Problem | Candidate action |
-|---|---|
-| Large scan on Gold orders | Push filters early, select needed columns, inspect pruning/data skipping; consider liquid clustering after workload testing. |
-| Thousands of small files | Review file sizes and write pattern; compact via supported `OPTIMIZE` or managed optimization. |
-| Shuffle-heavy joins | Verify join cardinality and filter; broadcast a genuinely small side when appropriate. |
-| Skewed key | Look for a few slow tasks; evaluate AQE, pre-aggregation or carefully designed salting. |
-| Executor spill | Reduce input width, improve partitioning or consider more memory per worker. |
-| Driver out of memory | Avoid collecting large datasets to the driver. Keep distributed computation distributed. |
-
-**AQE (Adaptive Query Execution)** adjusts certain execution decisions using runtime statistics. **Shuffle** redistributes data across partitions, often for joins and grouping. **Skew** means some partitions contain disproportionately more work. **Spill** moves intermediate data to disk under memory pressure.
-
-`OPTIMIZE` improves physical layout; `VACUUM` removes eligible old data files. They serve different purposes. Retention must preserve the required time travel and recovery window. Liquid clustering is a layout choice, not a reason to combine incompatible clustering and Z-order settings. [D2, D3]
-
-### Q11. How do you control Databricks costs?
-
-Tag workloads, measure cost per successful load, process only changes, avoid unnecessary scans and idle compute, and benchmark node sizes/autoscale. A data engineer works with the platform team to review compute quotas and spending.
-
-Example for the proposed normal classic job: average 6 workers plus 1 driver for 1.25 hours = 8.75 VM-node-hours if all seven nodes are present for that duration. Actual autoscaling and start/stop times change the number. VM-node-hours are not DBUs or a bill. Include compute usage, cloud resources, storage, I/O and applicable pricing. When available and authorized, use `system.billing.usage` and job cost/performance system tables. [D4]
-
-### Q12. Why Delta Lake instead of just Parquet? Which runtime did you use?
-
-Parquet is a columnar file format. Delta adds a transaction log and table semantics, enabling changes, reliable table commits, MERGE and version history. A Delta table commonly stores its data in Parquet files, plus transaction-log information.
-
-Know the actual runtime/compute type of your workspace rather than invent a version. In a classic cluster, verify the configured Databricks Runtime, Spark version and Python version; on serverless, check the environment/runtime information available to you. Report the version you actually used. Never infer the lab's version from a proposed VM type.
+**Project connection:** `resources/jobs.yml` contains task dependencies and scheduling. Jobs run history provides task durations; `governance.pipeline_run_audit` and `meta.load_control` capture start/end times and status.
 
 ---
 
-## Official documentation
+## Q8. What happens on a sale day?
 
-- [D1] [Azure Ddsv5 VM sizes](https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/ddsv5-series).
-- [D2] [Spark UI: investigate skew and spill](https://docs.databricks.com/aws/en/optimizations/spark-ui-guide/long-spark-stage-page).
-- [D3] [Azure Databricks data skipping and table layout](https://learn.microsoft.com/azure/databricks/delta/data-skipping).
-- [D4] [Azure Databricks: monitor job costs and performance](https://learn.microsoft.com/azure/databricks/admin/system-tables/jobs-cost).
+A major sale means more orders, payments, stock changes and customer events. Test a scenario where all source input observations grow five times.
+
+| Metric | Normal day | 5× peak scenario |
+|---|---:|---:|
+| New orders | 500,000 | 2.5 million |
+| New order items | 1.25 million | 6.25 million |
+| Input observations | 12.03 million | 60.15 million |
+| Raw input | 9.82 GB | 49.10 GB |
+| Workers | 4–8 | 4–16 |
+| Runtime budget | 75 min | 180 min |
+| Finish | 03:15 | 05:00 |
+| Reporting deadline | 06:00 | 06:00 |
+
+### How the team prepares
+
+1. Test peak-size data in a safe environment before the sale.
+2. Identify stages that grow disproportionately with data volume.
+3. Increase the worker maximum only if the processing benefits.
+4. Agree SQL connection limits with the database team.
+5. Check file layout, skewed joins and affected Gold partitions or clustering ranges.
+6. Set appropriate alerts and prepare a recovery plan.
+
+Adding twice as many workers does not guarantee twice the processing speed. Database read limits, file sizes and unequal work distribution can still slow the job.
+
+**Project connection:** Job compute policy, `resources/jobs.yml`, Spark UI, `meta.load_control` and monitoring. The fivefold load is a stress-test scenario used to justify these decisions.
+
+---
+
+## Q9. A normal-day job takes three hours instead of 75 minutes. How do you debug it?
+
+The first step is not to increase cluster size. Find the stage that is responsible for the delay.
+
+### Example investigation
+
+| Stage | Normal | Slow run |
+|---|---:|---:|
+| Setup | 5 min | 5 min |
+| Ingestion | 15 min | 15 min |
+| Silver | 25 min | 130 min |
+| Gold | 25 min | 25 min |
+| Reconciliation | 5 min | 5 min |
+| **Total** | **75 min** | **180 min** |
+
+This example isolates Silver: it is responsible for all 105 extra minutes.
+
+```mermaid
+flowchart TD
+    A["Run takes 180 min instead of 75"] --> B["Jobs UI: compare task durations"]
+    B --> C["Silver is slow"]
+    C --> D["Compare input rows, files, and recent code"]
+    D --> E["Spark UI: stages and task metrics"]
+    E --> F{"What is the bottleneck?"}
+    F -->|"One or few long tasks"| G["Investigate skew"]
+    F -->|"Spill or memory pressure"| H["Reduce data width or improve memory"]
+    F -->|"Large scan or shuffle"| I["Inspect filters, joins and layout"]
+    G --> J["Change one thing; test equivalent input"]
+    H --> J
+    I --> J
+    J --> K["Compare duration, cost and correct output"]
+```
+
+### What to look for
+
+- **Shuffle:** Spark moves data between workers for operations such as joins and grouping. Too much movement can be slow.
+- **Skew:** A few partitions receive much more data than the others. One slow task can delay the entire stage.
+- **Spill:** Spark writes intermediate data to disk when it cannot fit in memory.
+- **Execution plan:** The operations Spark intends to perform; check it for unnecessary joins, full scans or missing filters.
+
+After finding the cause, fix it in Dev/Test, compare equivalent input and validate output before release. Keep the incident owner informed when the deadline is at risk.
+
+**Project connection:** Jobs UI, Spark UI, `meta.load_control`, `governance.pipeline_run_audit`, `silver.py` and the deployed release SHA. Query plans and metrics narrow down the exact operation.
+
+---
+
+## Q10. How do you optimize large Delta tables and Spark joins?
+
+Optimization starts by identifying the problem rather than applying every available feature.
+
+### Example — data skew
+
+One popular product can have far more order items than other products. A join or aggregation grouped by that product can place much of the work on one partition.
+
+| Partition | Example rows before adjustment | Work distribution |
+|---|---:|---|
+| P1 | 900,000 | Very heavy |
+| P2 | 40,000 | Small |
+| P3 | 30,000 | Small |
+| P4 | 30,000 | Small |
+
+```mermaid
+flowchart LR
+    A["Large join input"] --> P1["P1: 900,000"]
+    A --> P2["P2: 40,000"]
+    A --> P3["P3: 30,000"]
+    A --> P4["P4: 30,000"]
+    P1 --> B["Stage waits for slow task"]
+    P2 --> B
+    P3 --> B
+    P4 --> B
+```
+
+Adding workers alone does not automatically split the oversized partition. First investigate key distribution and join logic.
+
+| Problem observed | Action to investigate |
+|---|---|
+| Full scans on large Delta tables | Read required columns and filter relevant dates early; evaluate data skipping and liquid clustering |
+| Many small files | Compact files with supported `OPTIMIZE` or managed optimization |
+| Large shuffle | Filter early, ensure join keys are correct, broadcast a truly small table when appropriate |
+| Skewed joins | Examine AQE, pre-aggregate where valid, or use carefully designed salting |
+| Excessive spill | Reduce columns and data sizes per task, improve partitioning, or choose more memory |
+| Driver runs out of memory | Avoid `collect()` on millions of records |
+
+**Terms:**
+
+- **Broadcast join:** Sends a small input to executors so the large input does not need a full shuffle for that join.
+- **AQE (Adaptive Query Execution):** Spark can adjust some decisions, including skew handling, after seeing execution statistics.
+- **Salting:** Adds a controlled extra key to distribute a badly skewed join or grouping. It must preserve correct results.
+- **Data skipping:** Uses file information to avoid reading files unlikely to contain matching rows.
+- **Liquid clustering:** Organizes data around chosen access patterns; choose layout after evaluating queries.
+- **OPTIMIZE:** Improves physical file layout. **VACUUM** removes eligible old files; it is not a substitute for file compaction or a reason to shorten the required recovery history.
+
+**Project connection:** `silver.py` joins transactional entities; `gold.py` creates analytical tables. Use Spark query plans, stage metrics and Delta table statistics to inspect these operations. At scale, update affected data rather than blindly rebuilding every table.
+
+---
+
+## Q11. How do you control Databricks costs?
+
+Cost optimization means meeting the reporting deadline and quality goals without paying for unnecessary work.
+
+1. Load only new/changed data; do not repeatedly extract all history.
+2. Schedule the workload and avoid compute running unused.
+3. Use a tested autoscale range rather than an arbitrarily large cluster.
+4. Read only the required data, avoid duplicate processing and optimize expensive joins.
+5. Monitor actual cost by job, environment and successful data load.
+6. Test Photon (Databricks' optimized execution engine) if suitable; compare total cost, not just execution time.
+
+### Simple compute calculation
+
+A normal 75-minute run is 1.25 hours. If the classic cluster averages 6 workers and 1 driver present throughout the run:
+
+```text
+7 nodes × 1.25 hours = 8.75 VM-node-hours
+```
+
+VM-node-hours are a planning quantity, not a cloud bill. Databricks usage units (DBUs), actual VM usage, storage, networking and pricing all matter. Autoscaling and startup change the actual usage.
+
+**Project connection:** Job tags, authorized billing system tables such as `system.billing.usage`, Jobs run duration and the load counts in `meta.load_control`.
+
+---
+
+## Q12. Why Delta Lake instead of just Parquet? Which runtime did you use?
+
+Parquet is a columnar file format. Delta Lake uses data files and a transaction log to manage a reliable table.
+
+```mermaid
+flowchart LR
+    A["Delta table"] --> B["Parquet data files"]
+    A --> C["_delta_log: transactions and table versions"]
+    C --> D["Read consistent version"]
+    C --> E["MERGE and history"]
+```
+
+| Requirement in EcomSphere | Why Delta helps |
+|---|---|
+| Insert source versions without duplicate writes | Use MERGE with a defined match condition |
+| Update trusted records | Use table mutations and controlled transformations |
+| Investigate changes after job failure | Inspect table history and available earlier versions |
+| Preserve a consistent table state | Delta commits table changes as transactions |
+
+A Delta table transaction does not automatically make every table in the whole pipeline one transaction.
+
+### What is Databricks Runtime?
+
+It is the software environment used to execute a workload, including Spark and compatible libraries. Select a supported runtime or serverless environment compatible with your libraries, required features and testing policy. Verify the actual configured version in the workspace; the supplied job does not specify a classic runtime version. Do not confuse the Azure VM SKU with the runtime version.
+
+**Project connection:** `ingestion.py` uses Delta MERGE; `operations.py` validates output; Jobs compute settings identify the execution environment. `DESCRIBE HISTORY` helps investigate Delta writes.
+
+---
+
+## Quick interview practice
+
+- Explain why 12.03 million input records do not represent 12.03 million new orders.
+- Explain why the 8 TB capacity budget is not a measured storage total.
+- If ingestion is fast but one Silver task is slow, what would you inspect first?
+- On a peak day, how much recovery time is available before 06:00?
+
+## Technical references
+
+- [Azure Ddsv5 VM sizes](https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/ddsv5-series)
+- [Databricks Spark UI troubleshooting](https://docs.databricks.com/aws/en/optimizations/spark-ui-guide/long-spark-stage-page)
+- [Data skipping and table layout](https://learn.microsoft.com/azure/databricks/delta/data-skipping)
+- [Job cost and performance monitoring](https://learn.microsoft.com/azure/databricks/admin/system-tables/jobs-cost)
